@@ -205,10 +205,8 @@ namespace tracer {
                     horizontalLayout.childAlignment = TextAnchor.MiddleCenter;
                     horizontalLayout.childForceExpandHeight = false;
                     horizontalLayout.childForceExpandWidth = false;
-                    horizontalLayout.childControlHeight = false;
-                    horizontalLayout.childControlWidth = false;
-                    horizontalLayout.spacing = 2;
-
+                    
+                    //CHANGED BY THOMAS (set to true)
                     switch (item.genericActionType) {
                         case MenuItem.GenericActionEnum.ONCLICK:
                             newObjects[^1].AddComponent<GenericMenuClickListener>().InitListener(item.genericMenuAction);
@@ -299,6 +297,17 @@ namespace tracer {
                                 textComponent.color = manager.uiAppearanceSettings.colors.FontColor;
                                 textComponent.font = manager.uiAppearanceSettings.defaultFont;
                                 textComponent.fontSize = manager.uiAppearanceSettings.defaultFontSize;
+
+                                //CHANGED BY THOMAS TO SCALE TO ITS TEXT WITHIN
+                                // textComponent.textWrappingMode = TextWrappingModes.NoWrap;
+                                // HorizontalLayoutGroup textHorizontalLayout = button.gameObject.AddComponent<HorizontalLayoutGroup>();
+                                // textHorizontalLayout.childAlignment = TextAnchor.MiddleCenter;
+                                // textHorizontalLayout.childForceExpandHeight = false;
+                                // textHorizontalLayout.childForceExpandWidth = false;
+                                // textHorizontalLayout.childControlWidth = true;
+                                // textHorizontalLayout.childControlHeight = false;
+                                // textHorizontalLayout.padding = new RectOffset(2,2,0,0);
+                                // textHorizontalLayout.spacing = 0;
                             }
                             break;
                         case AbstractParameter.ParameterType.BOOL: {

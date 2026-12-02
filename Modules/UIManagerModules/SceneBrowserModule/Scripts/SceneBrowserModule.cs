@@ -55,7 +55,7 @@ namespace tracer
         //! @param Manager The manager (SceneManager) of this module.
         //!
         public SceneBrowserModule(string name, Manager manager) : base(name, manager) {
-            load = false;
+            //load = false;
         }
 
         private void Logout() {
@@ -72,10 +72,19 @@ namespace tracer
 
             CreateLoadingDataMenuTree();
 
+
+            // FLOW TO BE
+            // check SceneManager if data is already loaded
+            //      yes: display it
+            //      no: add listener, trigger loading, show loading info
+            // ---------------------------------------------------------
+
             //Mockup User Info
             //IMAGE/PIC TODO: implement simple class to do so
                 //MenuItem userPicMenuItem = new MenuItem(MenuItem.IType.TEXT, null, );
                 //ClassParameter<MenuItem> userPic = new ClassParameter<MenuItem>(userPicMenuItem, "userPic");
+            
+        /*
             ClassParameter<string> userName = new ClassParameter<string>("Ludwig Mies van der Rohe", "userName");
             ClassParameter<Action> logoutButton = new ClassParameter<Action>(Logout, "Logout");
 
@@ -116,6 +125,7 @@ namespace tracer
             m_menu.caption = "Scene Browser";
             m_menu.iconResourceLocation = "Images/menu_open_button"; //if we want to open it seperately (maybe for testing)
             manager.addMenu(m_menu);
+        */
 
             // add elements to start menu (for testing it)
             ClassParameter<Action> openMenuButton = new ClassParameter<Action>(OpenSceneBrowserMenu, "Browse Scenes");
@@ -132,8 +142,86 @@ namespace tracer
                 .Add("Loading Scene Info Data") //example #2: cannot simply and easy have an animated text for loading "..."
             .End();
             m_loadingDataMenu.caption = "Scene Browser";
-            manager.addMenu(m_loadingDataMenu);            
+            manager.addMenu(m_loadingDataMenu);     
         }
+
+        #region TEST SCENE LOAD IMPLEMENTATION
+
+        List<string> sceneNames = new();
+        List<string> sceneInfos = new();
+        List<byte[]> sceneThumbnails = new();
+        List<ClassParameter<Action>> sceneLoadButton = new();
+
+        private async void DataHubInfoScene(){
+            NetworkManager networkManager = core.getManager<NetworkManager>();
+            List<byte[]> responses = await networkManager.SendServerCommand(new byte[] { (byte)NetworkManagerModule.DataHubMessageType.FILEINFO });
+
+            sceneNames = new();
+            sceneInfos = new();
+            sceneThumbnails = new();
+            sceneLoadButton = new();
+
+            //int infoNBR = 0;
+            for (int i = 0; i < responses.Count - 1; i += 2){
+                string sceneNameFound = System.Text.Encoding.UTF8.GetString(responses[i]);
+                byte[] sceneThumbnailFound = responses[i+1];
+                //RPCParameter<int> selectInfoParameter = new RPCParameter<int>(infoNBR++, response, null, false);
+                //selectInfoParameter.setCall(DataHubLoadScene);
+                //serverSceneMenu.Add(selectInfoParameter, responses[i+1]);
+                Debug.Log("Scene Name found on DataHub: "+sceneNameFound);
+
+                sceneNames.Add(sceneNameFound);
+                sceneInfos.Add("MOCKUP_INFO >> Ort:Ludwigsburg, Created:2026-11-01, Modified:2026-11-11, Size:120mb, Version:1.4, ScanInfo:Drohne, Wetter:bewölkt & trocken, RechteInhaber:Firmen GmbH, Info:Erster Scan am Tag xyz von Person abc. Hat ungefähr 4 Stunden gedauert.");
+                sceneThumbnails.Add(sceneThumbnailFound);
+                sceneLoadButton.Add( new ClassParameter<Action>(delegate {LoadSceneAtIndex(i/2); }, "Load") );
+            }         
+
+            // once finished, just for understanding the flow: add a button to the current menu to "show loaded info"
+            ClassParameter<Action> displayLoadedInfoButton = new ClassParameter<Action>(DisplaySceneInfoData, "Display Loaded Info");
+            manager.hideMenu();
+            m_loadingDataMenu = new MenuTree();
+            m_loadingDataMenu.Begin(MenuItem.IType.HSPLIT)
+                .Add("Loading Scene Info Data") //example #2: cannot simply and easy have an animated text for loading "..."
+                .Add(displayLoadedInfoButton)
+            .End();
+            m_loadingDataMenu.caption = "Scene Browser";
+            manager.showMenu(m_loadingDataMenu);
+        }
+
+        private void DisplaySceneInfoData() {
+            ClassParameter<Action> logoutButton = new ClassParameter<Action>(Logout, "Logout");
+            m_menu = new MenuTree()
+              .Begin(MenuItem.IType.VSPLIT)
+                   // === Chapter 1: User Info (Pic, Name, Online, Logout-Button) ===
+                   .Add("User Info")
+                   .Begin(MenuItem.IType.HSPLIT)
+                       //.Add(userName) "Ludwig Mies van der Rohe"
+                       .Add("Ludwig Mies van der Rohe")
+                       .Add(logoutButton)
+                   .End();
+
+            // === Chapter 1: Scene List
+            m_menu.Add("Scene List");
+            for(int x = 0; x<sceneNames.Count; x++) {
+                //create a test HSPLIT MenuItem item with a Paramater from type Action to execute a function on click
+                m_menu.Begin(MenuItem.IType.HSPLIT, MenuItem.GenericActionEnum.ONCLICK, delegate{ UnityEngine.Debug.Log("HSPLIT PRESSED"); })
+                    .Add(MenuItem.IType.IMAGE, null, sceneThumbnails[x]/*DynamicImageGenerator.GenerateAbstractLandscape32x32()*/)
+                    .Begin(MenuItem.IType.VSPLIT)
+                        .Add(sceneNames[x])
+                        //.Add(sceneInfos[x])
+                    .End()
+                    .Add(sceneLoadButton[x])
+                .End();
+            }
+            m_menu.End();
+
+            m_menu.caption = "Scene Browser";
+            // m_menu.iconResourceLocation = "Images/menu_open_button"; //if we want to open it seperately (maybe for testing)
+            // manager.addMenu(m_menu);
+            manager.hideMenu();
+            manager.showMenu(m_menu);
+        }
+        #endregion
 
         //!
         //! Function to grab scene data from SceneManager
@@ -197,6 +285,7 @@ namespace tracer
 
             //otherwise add listener and show loading menu
             manager.showMenu(m_loadingDataMenu);
+            DataHubInfoScene();
         }
 
         //!
@@ -209,6 +298,16 @@ namespace tracer
             UnityEngine.Debug.Log("Load Scene at "+path);
             core.getManager<SceneManager>().RaiseSceneLoadDemand(this, path);
             manager.hideMenu();
+        }
+
+        //!
+        //! Function that loads an online scene at DataHub's index
+        //!
+        private async void LoadSceneAtIndex(int index) {
+            NetworkManager networkManager = core.getManager<NetworkManager>();
+
+            await networkManager.SendServerCommand(new byte[] { (byte)NetworkManagerModule.DataHubMessageType.SENDSCENE, (byte) index });
+            networkManager.RequestSceneReceive();
         }
     }
 }
