@@ -155,7 +155,7 @@
                 else if (mode == 2u) { qw = a; qx = b; qy = d; qz = c; }
                 else                 { qw = a; qx = b; qy = c; qz = d; }
 
-                return float4(qw, -qx, -qy, qz);
+                return float4(qw, qx, qy, qz);
             }
 
             v2fShadow vertShadow(appdataShadow v)
@@ -295,7 +295,7 @@
                 else if (mode == 2u) { qw = a; qx = b; qy = d; qz = c; }
                 else                 { qw = a; qx = b; qy = c; qz = d; }
 
-                return float4(qw, -qx, -qy, qz);
+                return float4(qw, qx, qy, qz);
             }
 
             v2fSelfShadow vertSelfShadow(appdataSelfShadow v)

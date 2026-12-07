@@ -158,7 +158,7 @@ namespace tracer
                 Color sunColor = new Color(1f, MathF.Exp(-0.05f * m), MathF.Exp(-0.18f * m));
                 color.value = new Color(1f, MathF.Exp(-0.05f * m), MathF.Exp(-0.18f * m));
                 _lock = false;
-                intensity.value = sinSunHeight;
+                intensity.value = sinSunHeight*1.5f;
 
                 //Debug.Log("Sun color: " + sunColor + "| Sin Sun Height: " + sinSunHeight);
                 //Debug.Log("Sun height: " + sunHeight + "| Sun direction: " + sunDirection);

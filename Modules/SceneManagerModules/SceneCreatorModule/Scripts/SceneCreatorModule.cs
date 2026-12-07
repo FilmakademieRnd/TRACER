@@ -690,7 +690,9 @@ private const string WEBP_DLL = "__Internal";
                 if (gsPack == null || gsPack.count <= 0) continue;
 
                 int count = gsPack.count;
-                int version = gsPack.version;
+                int rawVersion = gsPack.version;
+                int version = rawVersion & 0x7F;
+                bool isOpenCV = (rawVersion & (1 << 7)) != 0;
 
                 // 1. Build 256-entry lookup tables for scales and SH0 base colors
                 NativeArray<byte> scaleRemapLUT = new NativeArray<byte>(256, Allocator.TempJob);
@@ -743,7 +745,9 @@ private const string WEBP_DLL = "__Internal";
                     ColorRemapLUT = colorRemapLUT,
                     MeansMin = boundsMinVec,
                     MeansMax = boundsMaxVec,
-                    IsVersion2 = (version == 2),
+                    IsVersion2 = (version >= 2),
+                    IsVersion3 = (version >= 3),
+                    IsOpenCV = isOpenCV,
                     PackedSplats = packedSplats,
                 };
 
@@ -784,6 +788,8 @@ private const string WEBP_DLL = "__Internal";
 
                         // Sign flips matching SourceCoordinates.RUB to Unity left-handed conversion
                         float[] shRubSigns = { 1f, -1f, 1f, 1f, -1f, 1f, -1f, 1f, 1f, -1f, 1f, -1f, 1f, -1f, 1f };
+                        float[] shOpenCvSigns = { -1f, 1f, 1f, -1f, -1f, 1f, 1f, 1f, -1f, -1f, 1f, -1f, 1f, 1f, 1f };
+                        float[] activeShSigns = isOpenCV ? shOpenCvSigns : shRubSigns;
 
                         // Decode SH cluster centroids with vertical row flip matching WebP bottom-up layout
                         for (int paletteY = 0; paletteY < centH; paletteY++)
@@ -797,7 +803,7 @@ private const string WEBP_DLL = "__Internal";
                                     if (srcPixelIdx >= shCentroids.Length) continue;
 
                                     Rgba32 cp = shCentroids[srcPixelIdx];
-                                    float sign = shRubSigns[k];
+                                    float sign = activeShSigns[k];
 
                                     float cx = sign * (hasShNCB ? gsPack.shNcodebook[cp.R] : (cp.R / 255f * 2f - 1f));
                                     float cy = sign * (hasShNCB ? gsPack.shNcodebook[cp.G] : (cp.G / 255f * 2f - 1f));
@@ -829,17 +835,18 @@ private const string WEBP_DLL = "__Internal";
                 // 5. Compute world-space bounding box from header limits
                 float3 bMin = boundsMinVec;
                 float3 bMax = boundsMaxVec;
-                if (version == 2)
+                if (version >= 2)
                 {
                     bMin = math.sign(bMin) * (math.exp(math.abs(bMin)) - 1.0f);
                     bMax = math.sign(bMax) * (math.exp(math.abs(bMax)) - 1.0f);
                 }
-                Vector3 finalMin = new Vector3(bMin.x, bMin.y, -bMax.z);
-                Vector3 finalMax = new Vector3(bMax.x, bMax.y, -bMin.z);
+                Vector3 finalMin = isOpenCV ? new Vector3(bMin.x, -bMax.y, bMin.z) : new Vector3(bMin.x, bMin.y, -bMax.z);
+                Vector3 finalMax = isOpenCV ? new Vector3(bMax.x, -bMin.y, bMax.z) : new Vector3(bMax.x, bMax.y, -bMin.z);
                 Bounds bounds = new Bounds((finalMin + finalMax) * 0.5f, finalMax - finalMin);
 
                 // 6. Upload packed buffers to GPU and dispose temporary unmanaged memory
                 GsplatRenderer.RenderResource gpuResource = new GsplatRenderer.RenderResource(packedSplats, packedSHLabels, unpackedSHCentroids, finalCount, bounds);
+
                 SceneGplatResourceList.Add(gpuResource);
 
                 scaleRemapLUT.Dispose();
@@ -872,6 +879,8 @@ private const string WEBP_DLL = "__Internal";
             public float3 MeansMin;
             public float3 MeansMax;
             public bool IsVersion2;
+            public bool IsVersion3;
+            public bool IsOpenCV;
 
             [WriteOnly] public NativeArray<uint4> PackedSplats;
 
@@ -898,7 +907,9 @@ private const string WEBP_DLL = "__Internal";
                     n = math.sign(n) * (math.exp(math.abs(n)) - 1.0f);
                 }
 
-                float3 position = new float3(n.x, n.y, -n.z);
+                float3 position = IsOpenCV
+                    ? new float3(n.x, -n.y, n.z)
+                    : new float3(n.x, n.y, -n.z);
 
                 // Hardware SIMD conversion from float3 to 16-bit half-floats
                 uint3 halfPos = math.f32tof16(position);
@@ -909,22 +920,106 @@ private const string WEBP_DLL = "__Internal";
                 byte b = ColorRemapLUT[colorPixel.B];
                 uint word0 = (uint)r | ((uint)g << 8) | ((uint)b << 16) | ((uint)colorPixel.A << 24);
 
-                // 3. Word 1 & Word 2: Half-float Positions + Quat R & G
-                uint word1 = halfPos.x | (halfPos.y << 16);
-                uint word2 = halfPos.z | ((uint)quatPixel.R << 16) | ((uint)quatPixel.G << 24);
+                // 3. Decode source quaternion (SOG v3: 24-bit exp map | SOG v2: Smallest-Three)
+                float qw = 1f, qx = 0f, qy = 0f, qz = 0f;
 
-                // 4. Word 3: Exact Scale indices + Quat B (6-bit) + Quat Alpha-Mode (2-bit)
+                if (IsVersion3)
+                {
+                    float3 v = new float3(
+                        (quatPixel.R / 255f * 2f - 1f) * math.PI,
+                        (quatPixel.G / 255f * 2f - 1f) * math.PI,
+                        (quatPixel.B / 255f * 2f - 1f) * math.PI
+                    );
+
+                    float theta = math.length(v);
+                    if (theta > 1e-6f)
+                    {
+                        float halfTheta = theta * 0.5f;
+                        float sinOverTheta = math.sin(halfTheta) / theta;
+                        qw = math.cos(halfTheta);
+                        qx = v.x * sinOverTheta;
+                        qy = v.y * sinOverTheta;
+                        qz = v.z * sinOverTheta;
+                    }
+                }
+                else
+                {
+                    const float invSqrt2 = 0.70710678118f;
+                    float da = (quatPixel.R / 255f * 2f - 1f) * invSqrt2;
+                    float db = (quatPixel.G / 255f * 2f - 1f) * invSqrt2;
+                    float dc = (quatPixel.B / 255f * 2f - 1f) * invSqrt2;
+                    float dd = math.sqrt(math.max(0f, 1f - (da * da + db * db + dc * dc)));
+
+                    uint srcMode = (uint)quatPixel.A & 0x03u;
+                    if (srcMode == 0u) { qw = dd; qx = da; qy = db; qz = dc; }
+                    else if (srcMode == 1u) { qw = da; qx = dd; qy = db; qz = dc; }
+                    else if (srcMode == 2u) { qw = da; qx = db; qy = dd; qz = dc; }
+                    else { qw = da; qx = db; qy = dc; qz = dd; }
+                }
+
+                // 4. Convert source handedness directly into Unity left-handed space
+                if (IsOpenCV)
+                {
+                    qx = -qx;
+                    qz = -qz;
+                }
+                else
+                {
+                    qx = -qx;
+                    qy = -qy;
+                }
+
+                // 5. Re-encode unified Unity quaternion into compact Smallest-Three (w, x, y, z)
+                float ax = math.abs(qx);
+                float ay = math.abs(qy);
+                float az = math.abs(qz);
+                float aw = math.abs(qw);
+
+                float qa, qb, qc;
+                uint quatMode2;
+
+                if (aw >= ax && aw >= ay && aw >= az)
+                {
+                    quatMode2 = 0u;
+                    float s = (qw < 0f) ? -1f : 1f;
+                    qa = qx * s; qb = qy * s; qc = qz * s;
+                }
+                else if (ax >= ay && ax >= az)
+                {
+                    quatMode2 = 1u;
+                    float s = (qx < 0f) ? -1f : 1f;
+                    qa = qw * s; qb = qy * s; qc = qz * s;
+                }
+                else if (ay >= az)
+                {
+                    quatMode2 = 2u;
+                    float s = (qy < 0f) ? -1f : 1f;
+                    qa = qw * s; qb = qx * s; qc = qz * s;
+                }
+                else
+                {
+                    quatMode2 = 3u;
+                    float s = (qz < 0f) ? -1f : 1f;
+                    qa = qw * s; qb = qx * s; qc = qy * s;
+                }
+
+                const float sqrt2 = 1.41421356237f;
+                uint qRByte = (uint)math.clamp(math.round((qa * sqrt2 * 0.5f + 0.5f) * 255f), 0f, 255f);
+                uint qGByte = (uint)math.clamp(math.round((qb * sqrt2 * 0.5f + 0.5f) * 255f), 0f, 255f);
+                uint qB6 = (uint)math.clamp(math.round((qc * sqrt2 * 0.5f + 0.5f) * 63f), 0f, 63f);
+
+                // 6. Pack Word 1, Word 2 & Word 3
+                uint word1 = halfPos.x | (halfPos.y << 16);
+                uint word2 = halfPos.z | (qRByte << 16) | (qGByte << 24);
+
                 byte sx = ScaleRemapLUT[scalePixel.R];
                 byte sy = ScaleRemapLUT[scalePixel.G];
                 byte sz = ScaleRemapLUT[scalePixel.B];
 
-                uint quatB6 = ((uint)quatPixel.B >> 2) & 0x3Fu;
-                uint quatMode2 = (uint)quatPixel.A & 0x03u;
-
                 uint word3 = (uint)sx |
                              ((uint)sy << 8) |
                              ((uint)sz << 16) |
-                             (quatB6 << 24) |
+                             (qB6 << 24) |
                              (quatMode2 << 30);
 
                 PackedSplats[i] = new uint4(word0, word1, word2, word3);

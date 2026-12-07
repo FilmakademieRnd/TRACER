@@ -86,7 +86,7 @@ float4 DecodeQuatSogV2(uint4 packedData)
         qz = d;
     }
 
-    return float4(qw, -qx, -qy, qz);
+    return float4(qw, qx, qy, qz);
 }
 
 float3x3 QuatToMat3(float4 R)
@@ -235,6 +235,11 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
     float diagonal1 = cov2D[0][0] + 0.3;
     float offDiagonal = cov2D[0][1];
     float diagonal2 = cov2D[1][1] + 0.3;
+    
+    // Mip-Splatting opacity compensation for 0.3px low-pass filter dilation (optional, could be deactivated)
+    float detOrig = max(0.0, cov2D[0][0] * cov2D[1][1] - offDiagonal * offDiagonal);
+    float detBlur = max(1e-6, diagonal1 * diagonal2 - offDiagonal * offDiagonal);
+    alpha *= sqrt(detOrig / detBlur);
 
     float mid = 0.5 * (diagonal1 + diagonal2);
     float radius = length(float2((diagonal1 - diagonal2) * 0.5, offDiagonal));
