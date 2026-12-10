@@ -42,8 +42,6 @@ namespace tracer{
     //!
     public class SelectionModule : UIManagerModule{
 
-        public const bool SHOW_DEBUG_LOG = false;
-
         //!
         //! A reference to the TRACER input manager.
         //!
@@ -115,18 +113,20 @@ namespace tracer{
 
             SceneObject sceneObject = GetSceneObjectAtPosition(evt.Position);
 
-            if (sceneObject != null){
+            if (sceneObject != null)
+            {
+                //Debug.Log(sceneObject.name);
                 
-                if(manager.isThisOurSelectedObject(sceneObject)){
+                if(manager.isThisOurSelectedObject(sceneObject))
                     return;
-                }else{
+                else
                     manager.clearSelectedObjects();
-                }
 
                 manager.addSelectedObject(sceneObject);
-            }else{
-                if(SHOW_DEBUG_LOG)
-                    Debug.Log("<color=red>no valid SceneObject to select</color>");
+            }
+            else
+            {
+                Debug.Log("<color=red>no valid SceneObject to select</color>");
                 manager.clearSelectedObjects();
             }
         }

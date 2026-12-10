@@ -128,7 +128,7 @@ namespace tracer
                 Light lightComponent = m_sun.AddComponent<Light>();
                 lightComponent.type = LightType.Directional;
                 lightComponent.color = Color.white;
-                lightComponent.intensity = 1;
+                lightComponent.intensity = 1.5f;
                 lightComponent.shadows = LightShadows.Soft;
                 lightComponent.shadowStrength = 0.8f;
                 lightComponent.shadowBias = 0f;

@@ -291,9 +291,8 @@ namespace tracer
             //! The ID for referencing the associated geometry data.
             public int gsId;
             public int shDegree;
-            public int sortMode;
 
-            // base: SceneNode(112) + gsId(4) + shDegree(4) + sortMode(4) = 124 Bytes
+            // base: SceneNode(112) + gsId(4) + shDegree(4)
             public override int FileStructureSize => 124;
 
             public override void Populate(BinaryReader reader)
@@ -302,7 +301,6 @@ namespace tracer
 
                 gsId = reader.ReadInt32();
                 shDegree = reader.ReadInt32();
-                sortMode = reader.ReadInt32();
             }
 
             public override void Serialize(BinaryWriter writer)
@@ -311,7 +309,6 @@ namespace tracer
 
                 writer.Write(gsId);
                 writer.Write(shDegree);
-                writer.Write(sortMode);
             }
         }
 
@@ -508,29 +505,16 @@ namespace tracer
         //!
         public class GaussianSpaltPackage
         {
-            public int version;
+            public int version;              // 101 = compressed GPU-ready format
             public int count;
-            public int shNcount;
-            public int shNbands;
-            public int meansLSize;
-            public int meansUSize;
-            public int scalesSize;
-            public int quatsSize;
-            public int sh0Size;
-            public int shNcentroidsSize;
-            public int shNlablesSize;
-            public float[] min; // 3x
-            public float[] max; // 3x
-            public float[] scalesCodebook; // 256x
-            public float[] sh0Codebook; // 256x
-            public float[] shNcodebook; // 256x
-            public byte[] c_meansL;
-            public byte[] c_meansU;
-            public byte[] c_scales;
-            public byte[] c_quats;
-            public byte[] c_sh0;
-            public byte[] c_shNcentroids;
-            public byte[] c_shNlables;
+            public int shBands;
+            public int shCentroidCount;
+            public Vector3 boundsCenter;
+            public Vector3 boundsExtents;
+
+            public byte[] compressedSplats;    // LZ4 + byte-transposed (count * 16 bytes uncompressed)
+            public byte[] compressedSHLabels;  // LZ4 compressed uint16[] (count * 2 bytes uncompressed) or empty
+            public byte[] compressedCentroids; // LZ4 compressed float4[] (shCentroidCount * 16 bytes uncompressed) or empty
         }
 
         //!

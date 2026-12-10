@@ -63,6 +63,10 @@ namespace tracer
             //! Global frame rate in t per second.
             //! 
             public int framerate = 60;
+            //! 
+            //! Global frame rate in t per second.
+            //! 
+            public int framerateLow = 10;
         }
         //!
         //! The _core settings.
@@ -155,6 +159,14 @@ namespace tracer
         //! Event invoked every second.
         //!
         public event EventHandler<byte> syncEvent;
+        //!
+        //! Event invoked when a ParameterObject has been added.
+        //!
+        public event EventHandler<ParameterObject> parameterObjectAdded;
+        //!
+        //! Event invoked when a ParameterObject has been renoved.
+        //!
+        public event EventHandler<ParameterObject> parameterObjectRemoved;
 
         //public event  EventHandler<string> QrCodeReady;
         [SerializeField] public bool useRandomCID = false;
@@ -255,7 +267,7 @@ namespace tracer
         {
             // Sync framerate to monitors refresh rate
             QualitySettings.vSyncCount = settings.vSyncCount;
-            Application.targetFrameRate = 10;
+            Application.targetFrameRate = settings.framerateLow;
 
             m_orientation = Input.deviceOrientation;
 
@@ -310,7 +322,7 @@ namespace tracer
 
             if (Interlocked.Decrement(ref m_fpsRequestCount) == 0)
             {
-                Application.targetFrameRate = 10;
+                Application.targetFrameRate = settings.framerate;
             }
         }
 
@@ -321,7 +333,7 @@ namespace tracer
 
         public void speedDownFPS()
         {
-            Application.targetFrameRate = 10;
+            Application.targetFrameRate = settings.framerateLow;
         }
 
 
@@ -431,6 +443,7 @@ namespace tracer
             }
 
             sceneObjects.Add(poID, parameterObject);
+            parameterObjectAdded?.Invoke(this, parameterObject);
         }
 
         public void removeParameterObject(ParameterObject parameterObject)
@@ -446,6 +459,8 @@ namespace tracer
 
             if (!sceneObjects.Remove(poID))
                 Helpers.Log($"Deletion of parameterObject (ID: {poID}) not possible, object cannot be found in Dictionary!", Helpers.logMsgType.WARNING);
+            else
+                parameterObjectRemoved?.Invoke(this, parameterObject);
         }
 
         //!

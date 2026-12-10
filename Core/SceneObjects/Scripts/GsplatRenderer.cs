@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using tracer;
 using Unity.Collections;
 using Unity.Mathematics;
 using UnityEngine;
@@ -12,8 +14,8 @@ public class GsplatRenderer : MonoBehaviour
         public static GraphicsBuffer AltPayloadBuffer { get; private set; }
         public static GraphicsBuffer PassHistBuffer { get; private set; }
         public static GraphicsBuffer GlobalHistBuffer { get; private set; }
-
         private static GraphicsBuffer s_dummyBuffer;
+
         public static GraphicsBuffer DummyBuffer
         {
             get
@@ -96,6 +98,8 @@ public class GsplatRenderer : MonoBehaviour
         public GraphicsBuffer DistanceBuffer { get; private set; }       // b_sort (uint)
         public GraphicsBuffer SHCentroidsBuffer { get; private set; }    // _SHCentroidsBuffer (float4)
         public GraphicsBuffer EvaluatedColorBuffer { get; private set; } // Pre-evaluated 10-10-10 HDR RGB color
+        public GraphicsBuffer ProjectedSplatBuffer { get; private set; } // Pre-evaluated Splat projection
+
 
         public RenderResource(
             NativeArray<uint4> packedSplats,
@@ -110,14 +114,15 @@ public class GsplatRenderer : MonoBehaviour
             PositionBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, GraphicsBuffer.UsageFlags.None, count, sizeof(uint) * 4);
             OrderBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, GraphicsBuffer.UsageFlags.None, count, sizeof(uint));
             DistanceBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, GraphicsBuffer.UsageFlags.None, count, sizeof(uint));
+            ProjectedSplatBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, GraphicsBuffer.UsageFlags.None, count * 2, sizeof(uint) * 4);
 
-            PositionBuffer.SetData(packedSplats);
+            PositionBuffer.SetData(packedSplats, 0, 0, count);
 
             // Allocate SH buffers ONLY if higher SH bands (1-3) are present
             if (shLabels.IsCreated && shLabels.Length > 0 && shCentroids.IsCreated && shCentroids.Length > 0)
             {
                 ScaleBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, GraphicsBuffer.UsageFlags.None, count, sizeof(uint));
-                ScaleBuffer.SetData(shLabels);
+                ScaleBuffer.SetData(shLabels, 0, 0, count);
 
                 SHCentroidsBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, GraphicsBuffer.UsageFlags.None, shCentroids.Length, sizeof(float) * 4);
                 SHCentroidsBuffer.SetData(shCentroids);
@@ -145,6 +150,7 @@ public class GsplatRenderer : MonoBehaviour
             if (EvaluatedColorBuffer != null && EvaluatedColorBuffer.IsValid()) EvaluatedColorBuffer.Dispose();
             if (OrderBuffer != null && OrderBuffer.IsValid()) OrderBuffer.Dispose();
             if (DistanceBuffer != null && DistanceBuffer.IsValid()) DistanceBuffer.Dispose();
+            if (ProjectedSplatBuffer != null && ProjectedSplatBuffer.IsValid()) ProjectedSplatBuffer.Dispose();
 
             PositionBuffer = null;
             ScaleBuffer = null;
@@ -152,6 +158,7 @@ public class GsplatRenderer : MonoBehaviour
             EvaluatedColorBuffer = null;
             OrderBuffer = null;
             DistanceBuffer = null;
+            ProjectedSplatBuffer = null;
         }
     }
 
@@ -160,9 +167,6 @@ public class GsplatRenderer : MonoBehaviour
     {
         // High-performance constant tweaks optimized for smooth WebGL WebGPU rendering
         public const uint SplatInstanceSize = 128; // Pack 128 splats into a single instanced mesh batch
-        public const float CameraTranslationThresholdSqr = 0.04f; // 0.2f * 0.2f (pre-squared for zero-allocation magnitude checks)
-        public const float CameraRotationThreshold = 10f; // Sort if camera rotates more than 10 degrees
-
         private static Mesh s_instancedMesh;
 
         /// <summary>
@@ -214,11 +218,11 @@ public class GsplatRenderer : MonoBehaviour
         }
     }
 
-    public float m_Brightness = 1.0f;
-    public float m_ScaleFactor = 1.0f;
-
-    internal Material SplatMaterial;
-    internal ComputeShader SortCompute;
+    private Material SplatMaterial;
+    private ComputeShader SortCompute;
+    private ComputeShader ProjectCompute;
+    private static Shader s_shadowDepthShader;
+    private static UnityEngine.Rendering.CommandBuffer s_selfShadowCmd;
 
     // Explicit object ownership: This renderer alone owns and destroys its GPU data resource
     private RenderResource m_gpuResource;
@@ -231,15 +235,35 @@ public class GsplatRenderer : MonoBehaviour
     private Vector3 m_lastCameraPos;
     private Quaternion m_lastCameraRot;
 
-    [Header("Sorting Precision")]
-    [Tooltip("Minimum camera movement in meters before re-sorting (default: 0.05m = 5cm)")]
-    [SerializeField] private float m_positionThreshold = 0.05f;
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct SceneLightData
+    {
+        public Vector4 posAndRange;
+        public Vector4 colorAndType;
+        public Vector4 dirAndSpot;
+    }
 
-    [Tooltip("Minimum camera rotation in degrees before re-sorting (default: 1.5 degrees)")]
-    [SerializeField] private float m_rotationThreshold = 1.5f;
+    private static int s_activeInstanceCount = 0;
+    private Core m_core;
+    private Camera m_lastSortCamera;
+    private const int k_maxSceneLights = 16;
+    private static GraphicsBuffer s_sceneLightsBuffer;
+    private static readonly SceneLightData[] s_lightDataArray = new SceneLightData[k_maxSceneLights];
+    private static int s_cachedLightCount = 0;
+    private static List<Light> s_cachedLights;
+    private Color m_highlightColor = Color.clear;
 
-    [Tooltip("Minimum time in seconds between two GPU sorts to protect framerate (default: 0.03s = ~30Hz)")]
-    [SerializeField] private float m_minSortInterval = 0.03f;
+    private static Light s_primaryShadowLight;
+    private static int s_shadowLightIndex = -1;
+    private static Camera s_shadowCam;
+    private static RenderTexture s_shadowRT;
+    private static int s_lastShadowFrame = -1;
+    private static Vector3 s_lastShadowCamPos;
+    private static Quaternion s_lastShadowCamRot;
+
+    private static readonly List<GsplatRenderer> s_activeRenderers = new List<GsplatRenderer>();
+    private bool m_isSelectable = false;
+    private static UnityEngine.Rendering.CommandBuffer s_idCmd;
 
     private float m_lastSortTime;
 
@@ -257,6 +281,7 @@ public class GsplatRenderer : MonoBehaviour
     private static readonly int k_alt = Shader.PropertyToID("b_alt");
     private static readonly int k_altPayload = Shader.PropertyToID("b_altPayload");
     private static readonly int k_orderBuffer = Shader.PropertyToID("_OrderBuffer");
+    private static readonly int k_projectBuffer = Shader.PropertyToID("_ProjectedSplatBuffer");
     private static readonly int k_scaleBuffer = Shader.PropertyToID("_ScaleBuffer");
     private static readonly int k_evalColorBuffer   = Shader.PropertyToID("_EvaluatedColorBuffer");
     private static readonly int k_shCentroidsBuffer = Shader.PropertyToID("_SHCentroidsBuffer");
@@ -264,6 +289,55 @@ public class GsplatRenderer : MonoBehaviour
     private static readonly int k_brightness = Shader.PropertyToID("_Brightness");
     private static readonly int k_scaleFactor = Shader.PropertyToID("_ScaleFactor");
     private static readonly int k_matrixM = Shader.PropertyToID("_MATRIX_M");
+    private static readonly int k_highlightColor = Shader.PropertyToID("_HighlightColor");
+
+    // additional chached IDs for projection, relighting and shadows
+    private static readonly int k_matrixMCompute = Shader.PropertyToID("_MatrixM");
+    private static readonly int k_shadowViewMatrix = Shader.PropertyToID("_ShadowViewMatrix");
+    private static readonly int k_shadowProjMatrix = Shader.PropertyToID("_ShadowProjMatrix");
+    private static readonly int k_shadowMapSize = Shader.PropertyToID("_ShadowMapSize");
+    private static readonly int k_useEvaluatedColor = Shader.PropertyToID("_UseEvaluatedColor");
+    private static readonly int k_gammaToLinear = Shader.PropertyToID("_GammaToLinear");
+    private static readonly int k_enableRelighting = Shader.PropertyToID("_EnableRelighting");
+    private static readonly int k_relightStrength = Shader.PropertyToID("_RelightStrength");
+    private static readonly int k_lightCount = Shader.PropertyToID("_LightCount");
+    private static readonly int k_ambientColor = Shader.PropertyToID("_AmbientColor");
+    private static readonly int k_worldSpaceCameraPos = Shader.PropertyToID("_WorldSpaceCameraPos");
+    private static readonly int k_receiveShadows = Shader.PropertyToID("_ReceiveShadows");
+    private static readonly int k_shadowLightIndex = Shader.PropertyToID("_ShadowLightIndex");
+    private static readonly int k_reversedZ = Shader.PropertyToID("_ReversedZ");
+    private static readonly int k_shadowBias = Shader.PropertyToID("_ShadowBias");
+    private static readonly int k_shadowStrength = Shader.PropertyToID("_ShadowStrength");
+    private static readonly int k_shadowMatrixVP = Shader.PropertyToID("_ShadowMatrixVP");
+    private static readonly int k_screenParams = Shader.PropertyToID("_ScreenParams");
+    private static readonly int k_orthoParams = Shader.PropertyToID("_OrthoParams");
+    private static readonly int k_matrixP = Shader.PropertyToID("_MatrixP");
+    private static readonly int k_sceneLightsBuffer = Shader.PropertyToID("_SceneLightsBuffer");
+    private static readonly int k_splatShadowMap = Shader.PropertyToID("_SplatShadowMap");
+
+    [Header("GSplat settings")]
+    public float m_Brightness = 1.0f;
+    public float m_ScaleFactor = 1.0f;
+
+    [Header("Sorting Precision")]
+    [Tooltip("Minimum camera movement in meters before re-sorting (default: 0.05m = 5cm)")]
+    [SerializeField] private float m_positionThreshold = 0.05f;
+
+    [Tooltip("Minimum camera rotation in degrees before re-sorting (default: 1.5 degrees)")]
+    [SerializeField] private float m_rotationThreshold = 1.5f;
+
+    [Tooltip("Minimum time in seconds between two GPU sorts to protect framerate (default: 0.03s = ~30Hz)")]
+    [SerializeField] private float m_minSortInterval = 0.03f;
+
+    [Header("Dynamic Lighting & Shadows (Toggleable)")]
+    public bool EnableRelighting = false;
+    [Range(0f, 1f)] public float RelightStrength = 0.75f;
+    public bool CastShadows = false;
+    public bool ReceiveShadows = false;
+    public bool SelfShadows = false;
+    [Range(0f, 1f)] public float ShadowStrength = 0.75f;
+    [Range(0.005f, 0.6f)] public float ShadowBias = 0.3f; // Bias in Metern (unabhängig von ShadowRange!)
+    public float ShadowRange = 50f;
 
     public void Initialize(RenderResource allocatedResource, int shBands)
     {
@@ -284,6 +358,8 @@ public class GsplatRenderer : MonoBehaviour
 #endif
         if (SortCompute == null)
             Debug.LogError("[GsplatRenderer] Critical: Sort ComputeShader could not be loaded from Resources.");
+        
+        if (ProjectCompute == null) ProjectCompute = Resources.Load<ComputeShader>("Shader/GsplatProject");
 
 
         if (m_mainCamera != null)
@@ -305,7 +381,30 @@ public class GsplatRenderer : MonoBehaviour
         }
 
         SetupPropertyBlock();
-        DispatchSort();
+        DispatchSort(m_mainCamera);
+    }
+    private static void OnParameterObjectAdded(object sender, ParameterObject obj)
+    {
+        if (obj == null || s_cachedLights == null) return;
+
+        Light[] newLights = obj.GetComponentsInChildren<Light>(true);
+        for (int i = 0; i < newLights.Length; i++)
+        {
+            if (newLights[i] != null && !s_cachedLights.Contains(newLights[i]))
+                s_cachedLights.Add(newLights[i]);
+        }
+    }
+
+    private static void OnParameterObjectRemoved(object sender, ParameterObject obj)
+    {
+        if (obj == null || s_cachedLights == null) return;
+
+        Light[] removedLights = obj.GetComponentsInChildren<Light>(true);
+        for (int i = 0; i < removedLights.Length; i++)
+        {
+            if (removedLights[i] != null)
+                s_cachedLights.Remove(removedLights[i]);
+        }
     }
 
     private void SetupPropertyBlock()
@@ -314,25 +413,15 @@ public class GsplatRenderer : MonoBehaviour
         if (m_propertyBlock == null) m_propertyBlock = new MaterialPropertyBlock();
 
         m_propertyBlock.SetInt(k_splatCount, (int)m_gpuResource.SplatCount);
-        m_propertyBlock.SetInt(k_shDegree, m_shBands);
 
-        // Core geometry and sorting index buffers
+        // Pass 1 reads _ProjectedSplatBuffer; Pass 2 & 3 (shadows) read _PositionBuffer
+        m_propertyBlock.SetBuffer(k_projectBuffer, m_gpuResource.ProjectedSplatBuffer);
         m_propertyBlock.SetBuffer(k_posBuffer, m_gpuResource.PositionBuffer);
-        m_propertyBlock.SetBuffer(k_orderBuffer, m_gpuResource.OrderBuffer);
-
-        // Bind pre-evaluated SH color buffer (with Metal dummy fallback when m_shBands == 0)
-        GraphicsBuffer evalColorBuf = (m_shBands > 0 && m_gpuResource.EvaluatedColorBuffer != null)
-            ? m_gpuResource.EvaluatedColorBuffer
-            : SortResource.DummyBuffer;
-
-        m_propertyBlock.SetBuffer(k_evalColorBuffer, evalColorBuf);
     }
 
-    private void DispatchSort()
+    private void DispatchSort(Camera cam)
     {
-        if (m_gpuResource == null || SortCompute == null) return;
-        if (m_mainCamera == null) m_mainCamera = Camera.main;
-        if (m_mainCamera == null) return;
+        if (m_gpuResource == null || SortCompute == null || cam == null) return;
 
         int count = (int)m_gpuResource.SplatCount;
 
@@ -355,7 +444,7 @@ public class GsplatRenderer : MonoBehaviour
         int kernelDownsweep = SortCompute.FindKernel("Downsweep");
 
         int threadBlocksCount = (count + 3839) / 3840;
-        Matrix4x4 modelViewMatrix = m_mainCamera.worldToCameraMatrix * transform.localToWorldMatrix;
+        Matrix4x4 modelViewMatrix = cam.worldToCameraMatrix * transform.localToWorldMatrix;
 
         // --- STEP 1: CALCULATE VIEW-SPACE DEPTH KEYS, SEED PAYLOAD & PRE-EVALUATE SH ---
         SortCompute.SetInt(k_splatCount, count);
@@ -415,52 +504,309 @@ public class GsplatRenderer : MonoBehaviour
         }
     }
 
-    private void LateUpdate()
+    private void OnCameraPreCull(Camera cam)
     {
-        if (m_gpuResource == null || SplatMaterial == null) return;
-        if (m_mainCamera == null) m_mainCamera = Camera.main;
-        if (m_mainCamera == null) return;
+        if (m_gpuResource == null || SplatMaterial == null || cam == null) return;
+        if (cam == s_shadowCam) return;
+        if (cam.cameraType != CameraType.Game && cam.cameraType != CameraType.SceneView) return;
 
-        // 1. Sort & evaluate SH1-3 after all camera/object movements in Update() have finished
+        // 1. Sort & evaluate SH1-3 for the currently rendering camera (Game OR Scene View)
         if (SortCompute != null && Time.unscaledTime - m_lastSortTime >= m_minSortInterval)
         {
-            Vector3 currentPos = m_mainCamera.transform.position;
-            Quaternion currentRot = m_mainCamera.transform.rotation;
+            Vector3 currentPos = cam.transform.position;
+            Quaternion currentRot = cam.transform.rotation;
 
             float posThresholdSqr = m_positionThreshold * m_positionThreshold;
             float travelDeltaSqr = (currentPos - m_lastCameraPos).sqrMagnitude;
             float angleDelta = Quaternion.Angle(m_lastCameraRot, currentRot);
 
-            if (travelDeltaSqr > posThresholdSqr || angleDelta > m_rotationThreshold || transform.hasChanged)
+            if (cam != m_lastSortCamera || travelDeltaSqr > posThresholdSqr || angleDelta > m_rotationThreshold || transform.hasChanged)
             {
+                m_lastSortCamera = cam;
                 m_lastCameraPos = currentPos;
                 m_lastCameraRot = currentRot;
                 transform.hasChanged = false;
                 m_lastSortTime = Time.unscaledTime;
-                DispatchSort();
+                DispatchSort(cam);
             }
         }
 
-        // 2. Update only per-frame dynamic uniforms
+        // 2. Update dynamic uniforms
         m_propertyBlock.SetMatrix(k_matrixM, transform.localToWorldMatrix);
         m_propertyBlock.SetFloat(k_scaleFactor, m_ScaleFactor);
         m_propertyBlock.SetFloat(k_brightness, m_Brightness);
 
-        // 3. Setup RenderParams using pre-allocated batch mesh and world-space bounds
+        // 3. Setup RenderParams scoped strictly to 'cam' (prevents double-drawing across cameras!)
         RenderParams rp = new RenderParams(SplatMaterial)
         {
+            camera = cam,
             worldBounds = CalcWorldBounds(m_gpuResource.Bounds, transform),
             matProps = m_propertyBlock,
-            layer = gameObject.layer
+            layer = gameObject.layer,
+            shadowCastingMode = CastShadows ? UnityEngine.Rendering.ShadowCastingMode.On : UnityEngine.Rendering.ShadowCastingMode.Off
         };
 
-        // 4. Submit instanced draw call (128 splats per instance)
+        // 4. Pre-project 1x per splat for 'cam'
+        if (ProjectCompute != null)
+        {
+            if (s_sceneLightsBuffer == null || !s_sceneLightsBuffer.IsValid())
+                s_sceneLightsBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, k_maxSceneLights, 48);
+
+            s_cachedLightCount = 0;
+            s_primaryShadowLight = null;
+            s_shadowLightIndex = -1;
+
+            if ((EnableRelighting || ReceiveShadows) && s_cachedLights != null)
+            {
+                for (int i = 0; i < s_cachedLights.Count && s_cachedLightCount < k_maxSceneLights; i++)
+                {
+                    Light l = s_cachedLights[i];
+                    if (l == null)
+                    {
+                        s_cachedLights.RemoveAt(i--);
+                        continue;
+                    }
+
+                    if (!l.enabled || !l.gameObject.activeInHierarchy || l.intensity <= 0.001f)
+                        continue;
+
+                    Color linCol = l.color.linear * l.intensity;
+                    if (l.type == LightType.Directional)
+                    {
+                        if (s_primaryShadowLight == null || s_primaryShadowLight.type != LightType.Directional)
+                        {
+                            s_primaryShadowLight = l;
+                            s_shadowLightIndex = s_cachedLightCount;
+                        }
+
+                        Vector3 dirToLight = -l.transform.forward;
+                        s_lightDataArray[s_cachedLightCount++] = new SceneLightData
+                        {
+                            posAndRange = Vector4.zero,
+                            colorAndType = new Vector4(linCol.r, linCol.g, linCol.b, 0f),
+                            dirAndSpot = new Vector4(dirToLight.x, dirToLight.y, dirToLight.z, 0f)
+                        };
+                    }
+                    else if (l.type == LightType.Point || l.type == LightType.Spot)
+                    {
+                        if (l.type == LightType.Spot && s_primaryShadowLight == null)
+                        {
+                            s_primaryShadowLight = l;
+                            s_shadowLightIndex = s_cachedLightCount;
+                        }
+
+                        Vector3 pos = l.transform.position;
+                        float invRangeSqr = 1f / Mathf.Max(0.0001f, l.range * l.range);
+                        Vector3 dirToSpot = (l.type == LightType.Spot) ? -l.transform.forward : Vector3.zero;
+                        float cosHalfSpot = (l.type == LightType.Spot) ? Mathf.Cos(l.spotAngle * 0.5f * Mathf.Deg2Rad) : 0f;
+
+                        s_lightDataArray[s_cachedLightCount++] = new SceneLightData
+                        {
+                            posAndRange = new Vector4(pos.x, pos.y, pos.z, invRangeSqr),
+                            colorAndType = new Vector4(linCol.r, linCol.g, linCol.b, 1f),
+                            dirAndSpot = new Vector4(dirToSpot.x, dirToSpot.y, dirToSpot.z, cosHalfSpot)
+                        };
+                    }
+                }
+
+                if (s_cachedLightCount > 0)
+                    s_sceneLightsBuffer.SetData(s_lightDataArray, 0, 0, s_cachedLightCount);
+            }
+
+            bool activeShadowRecv = ReceiveShadows && s_primaryShadowLight != null;
+            Matrix4x4 shadowVP = Matrix4x4.identity;
+            float ndcShadowBias = 0.001f;
+
+            if (activeShadowRecv)
+            {
+                if (s_shadowDepthShader == null)
+                {
+                    s_shadowDepthShader = Shader.Find("Hidden/GsplatShadowDepth");
+                    if (s_shadowDepthShader == null)
+                        s_shadowDepthShader = Resources.Load<Shader>("Shader/GsplatShadowDepth");
+                }
+
+                if (s_shadowRT == null)
+                {
+                    s_shadowRT = new RenderTexture(1024, 1024, 24, RenderTextureFormat.RFloat);
+                    s_shadowRT.filterMode = FilterMode.Point;
+                    s_shadowRT.Create();
+                }
+                if (s_shadowCam == null)
+                {
+                    var go = new GameObject("_GsplatShadowCam") { hideFlags = HideFlags.HideAndDontSave };
+                    s_shadowCam = go.AddComponent<Camera>();
+                    s_shadowCam.enabled = false;
+                    s_shadowCam.clearFlags = CameraClearFlags.SolidColor;
+                    s_shadowCam.backgroundColor = SystemInfo.usesReversedZBuffer ? Color.black : Color.white;
+                    s_shadowCam.targetTexture = s_shadowRT;
+                }
+
+                if (s_primaryShadowLight.type == LightType.Directional)
+                {
+                    const float fixedDepthSpan = 100f;
+                    const float shadowMapRes = 1024f;
+
+                    Vector3 focusCenter = cam.transform.position + cam.transform.forward * (ShadowRange * 0.5f);
+                    Quaternion lightRot = s_primaryShadowLight.transform.rotation;
+                    Vector3 lightDir = s_primaryShadowLight.transform.forward;
+
+                    float texelSize = (ShadowRange * 2f) / shadowMapRes;
+                    Vector3 lightSpacePos = Quaternion.Inverse(lightRot) * focusCenter;
+                    lightSpacePos.x = Mathf.Floor(lightSpacePos.x / texelSize) * texelSize;
+                    lightSpacePos.y = Mathf.Floor(lightSpacePos.y / texelSize) * texelSize;
+                    Vector3 snappedFocusCenter = lightRot * lightSpacePos;
+
+                    s_shadowCam.orthographic = true;
+                    s_shadowCam.orthographicSize = ShadowRange;
+                    s_shadowCam.nearClipPlane = 0.1f;
+                    s_shadowCam.farClipPlane = fixedDepthSpan;
+                    s_shadowCam.transform.SetPositionAndRotation(snappedFocusCenter - lightDir * (fixedDepthSpan * 0.5f), lightRot);
+
+                    ndcShadowBias = ShadowBias / fixedDepthSpan;
+                }
+                else // Spot Light
+                {
+                    s_shadowCam.orthographic = false;
+                    s_shadowCam.fieldOfView = s_primaryShadowLight.spotAngle;
+                    s_shadowCam.nearClipPlane = 0.1f;
+                    s_shadowCam.farClipPlane = s_primaryShadowLight.range;
+                    s_shadowCam.transform.SetPositionAndRotation(s_primaryShadowLight.transform.position, s_primaryShadowLight.transform.rotation);
+
+                    ndcShadowBias = ShadowBias * 0.01f;
+                }
+
+                Matrix4x4 gpuShadowProj = GL.GetGPUProjectionMatrix(s_shadowCam.projectionMatrix, false);
+                shadowVP = gpuShadowProj * s_shadowCam.worldToCameraMatrix;
+
+                // Polygon meshes render whenever frame or shadow camera transform changes (handles Game+SceneView & extra Editor repaints)
+                Vector3 shadowPos = s_shadowCam.transform.position;
+                Quaternion shadowRot = s_shadowCam.transform.rotation;
+
+                if ((s_lastShadowFrame != Time.frameCount || s_lastShadowCamPos != shadowPos || s_lastShadowCamRot != shadowRot) && s_shadowDepthShader != null)
+                {
+                    s_lastShadowFrame = Time.frameCount;
+                    s_lastShadowCamPos = shadowPos;
+                    s_lastShadowCamRot = shadowRot;
+                    s_shadowCam.RenderWithShader(s_shadowDepthShader, "RenderType");
+                }
+
+                if (SelfShadows && s_shadowDepthShader != null)
+                {
+                    int selfShadowPass = SplatMaterial.FindPass("SplatShadowDepth");
+                    if (selfShadowPass >= 0)
+                    {
+                        if (s_selfShadowCmd == null)
+                            s_selfShadowCmd = new UnityEngine.Rendering.CommandBuffer { name = "GsplatSelfShadow" };
+
+                        s_selfShadowCmd.Clear();
+                        s_selfShadowCmd.SetRenderTarget(s_shadowRT);
+
+                        Matrix4x4 shadowWriteProj = GL.GetGPUProjectionMatrix(s_shadowCam.projectionMatrix, true);
+                        m_propertyBlock.SetMatrix(k_shadowViewMatrix, s_shadowCam.worldToCameraMatrix);
+                        m_propertyBlock.SetMatrix(k_shadowProjMatrix, shadowWriteProj);
+                        m_propertyBlock.SetVector(k_shadowMapSize, new Vector2(1024f, 1024f));
+
+                        Mesh shadowBatchMesh = GsplatSettings.GetBatchMesh();
+                        int shadowInstanceCount = ((int)m_gpuResource.SplatCount + (int)GsplatSettings.SplatInstanceSize - 1) / (int)GsplatSettings.SplatInstanceSize;
+                        s_selfShadowCmd.DrawMeshInstancedProcedural(shadowBatchMesh, 0, SplatMaterial, selfShadowPass, shadowInstanceCount, m_propertyBlock);
+                        Graphics.ExecuteCommandBuffer(s_selfShadowCmd);
+                    }
+                }
+            }
+            int kernelProj = 0;
+            int count = (int)m_gpuResource.SplatCount;
+            Matrix4x4 mv = cam.worldToCameraMatrix * transform.localToWorldMatrix;
+            Matrix4x4 proj = GL.GetGPUProjectionMatrix(cam.projectionMatrix, cam.targetTexture != null);
+            ProjectCompute.SetVector(k_highlightColor, m_highlightColor);
+            ProjectCompute.SetInt(k_splatCount, count);
+            ProjectCompute.SetInt(k_useEvaluatedColor, (m_shBands > 0 && m_gpuResource.EvaluatedColorBuffer != null) ? 1 : 0);
+            ProjectCompute.SetInt(k_gammaToLinear, QualitySettings.activeColorSpace == ColorSpace.Linear ? 1 : 0);
+            ProjectCompute.SetFloat(k_scaleFactor, m_ScaleFactor);
+            ProjectCompute.SetFloat(k_brightness, m_Brightness);
+            ProjectCompute.SetInt(k_enableRelighting, EnableRelighting ? 1 : 0);
+            ProjectCompute.SetFloat(k_relightStrength, RelightStrength);
+            ProjectCompute.SetInt(k_lightCount, EnableRelighting ? s_cachedLightCount : 0);
+            ProjectCompute.SetVector(k_ambientColor, RenderSettings.ambientLight.linear);
+            ProjectCompute.SetVector(k_worldSpaceCameraPos, cam.transform.position);
+            ProjectCompute.SetMatrix(k_matrixMCompute, transform.localToWorldMatrix);
+            ProjectCompute.SetInt(k_receiveShadows, activeShadowRecv ? 1 : 0);
+            ProjectCompute.SetInt(k_shadowLightIndex, s_shadowLightIndex);
+            ProjectCompute.SetInt(k_reversedZ, SystemInfo.usesReversedZBuffer ? 1 : 0);
+            ProjectCompute.SetFloat(k_shadowBias, ndcShadowBias);
+            ProjectCompute.SetFloat(k_shadowStrength, ShadowStrength);
+            ProjectCompute.SetVector(k_shadowMapSize, new Vector2(1024f, 1024f));
+            ProjectCompute.SetMatrix(k_shadowMatrixVP, shadowVP);
+            ProjectCompute.SetVector(k_screenParams, new Vector4(cam.pixelWidth, cam.pixelHeight, 1f + 1f / cam.pixelWidth, 1f + 1f / cam.pixelHeight));
+            ProjectCompute.SetVector(k_orthoParams, new Vector4(cam.orthographicSize * cam.aspect, cam.orthographicSize, 0f, cam.orthographic ? 1f : 0f));
+            ProjectCompute.SetMatrix(k_matrixMV, mv);
+            ProjectCompute.SetMatrix(k_matrixP, proj);
+            ProjectCompute.SetBuffer(kernelProj, k_orderBuffer, m_gpuResource.OrderBuffer);
+            ProjectCompute.SetBuffer(kernelProj, k_posBuffer, m_gpuResource.PositionBuffer);
+            ProjectCompute.SetBuffer(kernelProj, k_evalColorBuffer, (m_shBands > 0 && m_gpuResource.EvaluatedColorBuffer != null) ? m_gpuResource.EvaluatedColorBuffer : SortResource.DummyBuffer);
+            ProjectCompute.SetBuffer(kernelProj, k_sceneLightsBuffer, s_sceneLightsBuffer);
+            ProjectCompute.SetTexture(kernelProj, k_splatShadowMap, activeShadowRecv ? (Texture)s_shadowRT : Texture2D.blackTexture);
+            ProjectCompute.SetBuffer(kernelProj, k_projectBuffer, m_gpuResource.ProjectedSplatBuffer);
+            int groups = (count + 255) / 256;
+            ProjectCompute.Dispatch(kernelProj, groups, 1, 1);
+        }
+        // 5. Submit instanced draw call exclusively for 'cam'
         Mesh batchMesh = GsplatSettings.GetBatchMesh();
         int instanceCount = ((int)m_gpuResource.SplatCount + (int)GsplatSettings.SplatInstanceSize - 1) / (int)GsplatSettings.SplatInstanceSize;
-
         Graphics.RenderMeshPrimitives(rp, batchMesh, 0, instanceCount);
     }
 
+    public void AssignSelectableId(int selectableIdProperty, Color32 packedId)
+    {
+        if (m_propertyBlock == null) m_propertyBlock = new MaterialPropertyBlock();
+        m_propertyBlock.SetColor(selectableIdProperty, packedId);
+        m_isSelectable = true;
+    }
+
+    public static void RenderSelectableIds(Camera cam, RenderTexture targetRT, LayerMask layerMask)
+    {
+        if (cam == null || targetRT == null || s_activeRenderers.Count == 0) return;
+
+        if (s_idCmd == null)
+            s_idCmd = new UnityEngine.Rendering.CommandBuffer { name = "GsplatSelectableIds" };
+
+        s_idCmd.Clear();
+        s_idCmd.SetRenderTarget(targetRT);
+
+        Mesh batchMesh = GsplatSettings.GetBatchMesh();
+        bool hasAny = false;
+
+        for (int i = 0; i < s_activeRenderers.Count; i++)
+        {
+            GsplatRenderer r = s_activeRenderers[i];
+            if (r == null || !r.isActiveAndEnabled || !r.m_isSelectable || r.m_gpuResource == null || r.SplatMaterial == null)
+                continue;
+
+            if ((layerMask.value & (1 << r.gameObject.layer)) == 0)
+                continue;
+
+            int idPass = r.SplatMaterial.FindPass("SelectableId");
+            if (idPass < 0) continue;
+
+            int instanceCount = ((int)r.m_gpuResource.SplatCount + (int)GsplatSettings.SplatInstanceSize - 1) / (int)GsplatSettings.SplatInstanceSize;
+            s_idCmd.DrawMeshInstancedProcedural(batchMesh, 0, r.SplatMaterial, idPass, instanceCount, r.m_propertyBlock);
+            hasAny = true;
+        }
+
+        if (hasAny)
+            Graphics.ExecuteCommandBuffer(s_idCmd);
+    }
+
+    public void SetHighlight(Color color, float strength = 0.35f)
+    {
+        Color lin = color.linear;
+        m_highlightColor = new Color(lin.r, lin.g, lin.b, Mathf.Clamp01(strength));
+    }
+
+    public void ClearHighlight()
+    {
+        m_highlightColor = Color.clear;
+    }
 
     private Bounds CalcWorldBounds(Bounds localBounds, Transform trans)
     {
@@ -476,17 +822,85 @@ public class GsplatRenderer : MonoBehaviour
         ) * 2f);
     }
 
+    private void OnEnable()
+    {
+        s_activeInstanceCount++;
+        if (!s_activeRenderers.Contains(this))
+            s_activeRenderers.Add(this);
+
+        Camera.onPreCull += OnCameraPreCull; // for Unity Editor Viewport
+
+        if (s_cachedLights == null)
+            s_cachedLights = new List<Light>(FindObjectsByType<Light>(FindObjectsSortMode.None));
+
+        if (m_core == null)
+            m_core = FindFirstObjectByType<Core>();
+
+        if (m_core != null)
+        {
+            m_core.parameterObjectAdded += OnParameterObjectAdded;
+            m_core.parameterObjectRemoved += OnParameterObjectRemoved;
+        }
+    }
+
+
+    private void OnDisable()
+    {
+        s_activeRenderers.Remove(this);
+        Camera.onPreCull -= OnCameraPreCull;
+
+        if (m_core != null)
+        {
+            m_core.parameterObjectAdded -= OnParameterObjectAdded;
+            m_core.parameterObjectRemoved -= OnParameterObjectRemoved;
+        }
+    }
+
     private void OnDestroy()
     {
-        // Shared scratch buffers (AltKeys, AltPayload, PassHist, GlobalHist) are managed 
-        // centrally by SortResource and must NOT be disposed per individual object.
-
-        // CRITICAL OWNERSHIP: This renderer instance is the sole keeper of its scene GPU buffers.
-        // Safely wipe the unmanaged VRAM memory blocks when this object gets destroyed.
         if (m_gpuResource != null)
         {
             m_gpuResource.Dispose();
             m_gpuResource = null;
+        }
+
+        s_activeInstanceCount = Mathf.Max(0, s_activeInstanceCount - 1);
+        if (s_activeInstanceCount == 0)
+        {
+            if (s_sceneLightsBuffer != null && s_sceneLightsBuffer.IsValid())
+            {
+                s_sceneLightsBuffer.Dispose();
+                s_sceneLightsBuffer = null;
+            }
+
+            if (s_shadowRT != null)
+            {
+                s_shadowRT.Release();
+                Destroy(s_shadowRT);
+                s_shadowRT = null;
+            }
+
+            if (s_shadowCam != null)
+            {
+                Destroy(s_shadowCam.gameObject);
+                s_shadowCam = null;
+            }
+
+            if (s_selfShadowCmd != null)
+            {
+                s_selfShadowCmd.Release();
+                s_selfShadowCmd = null;
+            }
+
+            if (s_idCmd != null)
+            {
+                s_idCmd.Release();
+                s_idCmd = null;
+            }
+
+            s_cachedLights = null;
+            s_primaryShadowLight = null;
+            s_lastShadowFrame = -1;
         }
     }
 }

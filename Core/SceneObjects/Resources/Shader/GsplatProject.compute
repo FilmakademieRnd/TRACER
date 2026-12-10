@@ -1,0 +1,427 @@
+#pragma kernel ProjectSplats
+#pragma target 4.5
+
+struct SceneLightData
+{
+    float4 posAndRange; // xyz = world position, w = 1.0 / (range * range) (0 for directional)
+    float4 colorAndType; // rgb = linear color * intensity, a = 0 (directional), 1 (point/spot)
+    float4 dirAndSpot; // xyz = normalized direction toward light, w = cos(spotHalfAngle) (0 for point)
+};
+
+uint _SplatCount;
+uint _UseEvaluatedColor;
+uint _GammaToLinear;
+float _ScaleFactor;
+float _Brightness;
+
+// --- TOGGLEABLE LIGHTING & SHADOW UNIFORMS ---
+uint _EnableRelighting;
+float _RelightStrength;
+uint _LightCount;
+float3 _AmbientColor;
+float3 _WorldSpaceCameraPos;
+float4 _HighlightColor; // rgb = color, a = strength 
+
+uint _ReceiveShadows;
+int _ShadowLightIndex;
+uint _ReversedZ;
+float _ShadowBias;
+float _ShadowStrength;
+float2 _ShadowMapSize;
+float4x4 _ShadowMatrixVP;
+
+float4 _ScreenParams;
+float4 _OrthoParams;
+float4x4 _MatrixM;
+float4x4 _MatrixMV;
+float4x4 _MatrixP;
+
+StructuredBuffer<uint4> _PositionBuffer;
+StructuredBuffer<uint> _EvaluatedColorBuffer;
+StructuredBuffer<uint> _OrderBuffer;
+StructuredBuffer<SceneLightData> _SceneLightsBuffer;
+Texture2D<float> _SplatShadowMap;
+RWStructuredBuffer<uint4> _ProjectedSplatBuffer;
+
+float4 DecodeQuatSogV2(uint4 packedData)
+{
+    float qR = float((packedData.z >> 16u) & 0xFFu) / 255.0;
+    float qG = float((packedData.z >> 24u) & 0xFFu) / 255.0;
+    float qB = float((packedData.w >> 24u) & 0x3Fu) / 63.0;
+    uint mode = (packedData.w >> 30u) & 0x03u;
+
+    const float invSqrt2 = 0.70710678118;
+    float a = (qR * 2.0 - 1.0) * invSqrt2;
+    float b = (qG * 2.0 - 1.0) * invSqrt2;
+    float c = (qB * 2.0 - 1.0) * invSqrt2;
+    float d = sqrt(max(0.0, 1.0 - (a * a + b * b + c * c)));
+
+    float qw, qx, qy, qz;
+    if (mode == 0u)
+    {
+        qw = d;
+        qx = a;
+        qy = b;
+        qz = c;
+    }
+    else if (mode == 1u)
+    {
+        qw = a;
+        qx = d;
+        qy = b;
+        qz = c;
+    }
+    else if (mode == 2u)
+    {
+        qw = a;
+        qx = b;
+        qy = d;
+        qz = c;
+    }
+    else
+    {
+        qw = a;
+        qx = b;
+        qy = c;
+        qz = d;
+    }
+
+    return float4(qw, qx, qy, qz);
+}
+
+float3x3 QuatToMat3(float4 R)
+{
+    float4 R2 = R + R;
+    float X = R2.x * R.w;
+    float4 Y = R2.y * R;
+    float4 Z = R2.z * R;
+    float W = R2.w * R.w;
+
+    return float3x3(
+        1.0 - Z.z - W, Y.z + X, Y.w - Z.x,
+        Y.z - X, 1.0 - Y.y - W, Z.w + Y.x,
+        Y.w + Z.x, Z.w - Y.x, 1.0 - Y.y - Z.z
+    );
+}
+
+float3 GammaToLinearApprox(float3 sRGB)
+{
+    return sRGB * (sRGB * (sRGB * 0.305306011 + 0.682171111) + 0.012522878);
+}
+
+float SampleSplatShadow(float3 worldPos)
+{
+    float4 shadowClip = mul(_ShadowMatrixVP, float4(worldPos, 1.0));
+    if (shadowClip.w <= 0.0001)
+        return 1.0;
+
+    float3 ndc = shadowClip.xyz / shadowClip.w;
+    float2 uv = ndc.xy * 0.5 + 0.5;
+
+    if (uv.x <= 0.01 || uv.x >= 0.99 || uv.y <= 0.01 || uv.y >= 0.99 || ndc.z <= 0.0 || ndc.z >= 1.0)
+        return 1.0;
+
+    int2 maxCoord = int2(_ShadowMapSize) - int2(1, 1);
+    int2 c0 = clamp(int2(uv * _ShadowMapSize), int2(0, 0), maxCoord);
+    int2 c1 = clamp(c0 + int2(1, 0), int2(0, 0), maxCoord);
+    int2 c2 = clamp(c0 + int2(0, 1), int2(0, 0), maxCoord);
+    int2 c3 = clamp(c0 + int2(1, 1), int2(0, 0), maxCoord);
+
+    float d0 = _SplatShadowMap.Load(int3(c0, 0));
+    float d1 = _SplatShadowMap.Load(int3(c1, 0));
+    float d2 = _SplatShadowMap.Load(int3(c2, 0));
+    float d3 = _SplatShadowMap.Load(int3(c3, 0));
+
+    float litSum = 0.0;
+    if (_ReversedZ != 0u)
+    {
+        litSum += ((ndc.z + _ShadowBias) >= d0) ? 1.0 : 0.0;
+        litSum += ((ndc.z + _ShadowBias) >= d1) ? 1.0 : 0.0;
+        litSum += ((ndc.z + _ShadowBias) >= d2) ? 1.0 : 0.0;
+        litSum += ((ndc.z + _ShadowBias) >= d3) ? 1.0 : 0.0;
+    }
+    else
+    {
+        litSum += ((ndc.z - _ShadowBias) <= d0) ? 1.0 : 0.0;
+        litSum += ((ndc.z - _ShadowBias) <= d1) ? 1.0 : 0.0;
+        litSum += ((ndc.z - _ShadowBias) <= d2) ? 1.0 : 0.0;
+        litSum += ((ndc.z - _ShadowBias) <= d3) ? 1.0 : 0.0;
+    }
+
+    float shadowFactor = litSum * 0.25;
+    return lerp(1.0, shadowFactor, _ShadowStrength);
+}
+
+[numthreads(256, 1, 1)]
+void ProjectSplats(uint3 id : SV_DispatchThreadID)
+{
+    uint orderId = id.x;
+    if (orderId >= _SplatCount)
+        return;
+
+    uint baseOut = orderId * 2u; 
+    uint splatId = _OrderBuffer[orderId]; 
+    uint4 packedData = _PositionBuffer[splatId];
+
+    // 1. Early alpha cull
+    float alpha = float((packedData.x >> 24u) & 0xFFu) * (1.0 / 255.0);
+    if (alpha < (1.0 / 255.0))
+    {
+        _ProjectedSplatBuffer[baseOut] = uint4(0, 0, 0, 0);
+        return;
+    }
+
+    // 2. Transform center & near-lens / frustum cull
+    float3 modelCenter = float3(
+        f16tof32(packedData.y & 0xFFFFu),
+        f16tof32((packedData.y >> 16u) & 0xFFFFu),
+        f16tof32(packedData.z & 0xFFFFu)
+    );
+
+    float4 centerView = mul(_MatrixMV, float4(modelCenter, 1.0));
+    if (centerView.z > 0.0)
+    {
+        _ProjectedSplatBuffer[baseOut] = uint4(0, 0, 0, 0);
+        return;
+    }
+
+    float4 centerProj = mul(_MatrixP, centerView);
+    float w = centerProj.w;
+    float guardW = w * 1.25;
+    if (w <= 0.12 || abs(centerProj.x) > guardW || abs(centerProj.y) > guardW)
+    {
+        _ProjectedSplatBuffer[baseOut] = uint4(0, 0, 0, 0);
+        return;
+    }
+    centerProj.z = clamp(centerProj.z, -abs(w), abs(w));
+
+    // 3. Unpack scale & quaternion, compute 3D covariance
+    uint3 uScale = uint3(packedData.w & 0xFFu, (packedData.w >> 8u) & 0xFFu, (packedData.w >> 16u) & 0xFFu);
+    const float lnScaleScale = (9.0 - (-12.0)) / 254.0;
+    float3 scale = float3(
+        (uScale.x == 0u) ? 0.0 : exp(-12.0 + float(uScale.x - 1u) * lnScaleScale),
+        (uScale.y == 0u) ? 0.0 : exp(-12.0 + float(uScale.y - 1u) * lnScaleScale),
+        (uScale.z == 0u) ? 0.0 : exp(-12.0 + float(uScale.z - 1u) * lnScaleScale)
+    );
+    float4 quat = DecodeQuatSogV2(packedData);
+
+    float3x3 rot = QuatToMat3(quat);
+    float3x3 M = transpose(float3x3(
+        scale.x * rot[0],
+        scale.y * rot[1],
+        scale.z * rot[2]
+    ));
+
+    float3 covA = float3(dot(M[0], M[0]), dot(M[0], M[1]), dot(M[0], M[2]));
+    float3 covB = float3(dot(M[1], M[1]), dot(M[1], M[2]), dot(M[2], M[2]));
+
+    float3x3 Vrk = float3x3(
+        covA.x, covA.y, covA.z,
+        covA.y, covB.x, covB.y,
+        covA.z, covB.y, covB.z
+    );
+
+   // 4. Project covariance to 2D screen-space ellipse
+    float3 viewDir = centerView.xyz / centerView.w;
+    float focal = _ScreenParams.x * _MatrixP[0][0];
+    float3 v = (_OrthoParams.w == 1.0) ? float3(0.0, 0.0, 1.0) : viewDir;
+
+    float J1 = focal / v.z;
+    float2 J2 = -J1 / v.z * v.xy;
+    float3x3 J = float3x3(J1, 0.0, J2.x, 0.0, J1, J2.y, 0.0, 0.0, 0.0);
+    float3x3 T = mul(J, (float3x3) _MatrixMV);
+    float3x3 cov2D = mul(mul(T, Vrk), transpose(T));
+
+    float diagonal1 = cov2D[0][0] + 0.3;
+    float offDiagonal = cov2D[0][1];
+    float diagonal2 = cov2D[1][1] + 0.3;
+
+    // Mip-Splatting opacity compensation for 0.3px low-pass filter dilation
+    float detOrig = max(0.0, cov2D[0][0] * cov2D[1][1] - offDiagonal * offDiagonal);
+    float detBlur = max(1e-6, diagonal1 * diagonal2 - offDiagonal * offDiagonal);
+    alpha *= sqrt(detOrig / detBlur);
+
+    float mid = 0.5 * (diagonal1 + diagonal2);
+    float radius = length(float2((diagonal1 - diagonal2) * 0.5, offDiagonal));
+    float lambda1 = mid + radius;
+    float lambda2 = max(mid - radius, 0.1);
+
+    float vmin = min(1024.0, min(_ScreenParams.x, _ScreenParams.y));
+    float l1 = 2.0 * min(sqrt(2.0 * lambda1), vmin);
+    float l2 = 2.0 * min(sqrt(2.0 * lambda2), vmin);
+
+    // optimisation val also be set to l1 < 0.8 && l2 < 0.8
+    if (l1 < 0.8 && l2 < 0.8)
+    {
+        _ProjectedSplatBuffer[baseOut] = uint4(0, 0, 0, 0);
+        return;
+    }
+
+    float2 c = float2(w, w) / _ScreenParams.xy;
+    float maxL = max(l1, l2);
+    if (any(abs(centerProj.xy) - float2(maxL, maxL) * c > float2(w, w)))
+    {
+        _ProjectedSplatBuffer[baseOut] = uint4(0, 0, 0, 0);
+        return;
+    }
+
+    float2 diagonalVector = normalize(float2(offDiagonal, lambda1 - diagonal1));
+    float clip = min(1.0, sqrt(-log((1.0 / 255.0) / alpha)) * 0.5);
+    float uvScale = _ScaleFactor * clip;
+
+    float2 axis1 = (l1 * diagonalVector) * c * uvScale;
+    float2 axis2 = (l2 * float2(diagonalVector.y, -diagonalVector.x)) * c * uvScale;
+
+    // 5. Sub-pixel cull & Close-Up Overdraw Clamp
+    float maxAxisNDC = max(length(axis1), length(axis2));
+    if (maxAxisNDC * max(_ScreenParams.x, _ScreenParams.y) * 0.5 < (w * 0.8))
+    {
+        _ProjectedSplatBuffer[baseOut] = uint4(0, 0, 0, 0);
+        return;
+    }
+
+    float maxRadiusNDC = w * 0.65;
+    if (maxAxisNDC > maxRadiusNDC)
+    {
+        float clampScale = maxRadiusNDC / maxAxisNDC;
+        axis1 *= clampScale;
+        axis2 *= clampScale;
+    }
+
+    // 6. Resolve base RGB color (SH0 or SH1-3 evaluated)
+    float3 rgb;
+    if (_UseEvaluatedColor != 0u)
+    {
+        uint packedEval = _EvaluatedColorBuffer[splatId];
+        float3 encShRgb = float3(
+            (packedEval & 0x3FFu),
+            ((packedEval >> 10u) & 0x3FFu),
+            ((packedEval >> 20u) & 0x3FFu)
+        ) * (1.0 / 1023.0);
+
+        // Decode Reinhard-encoded HDR SH radiance
+        rgb = encShRgb / max(0.02, 1.0 - encShRgb);
+    }
+    else
+    {
+        float3 encBase = float3(
+            (packedData.x & 0xFFu),
+            ((packedData.x >> 8u) & 0xFFu),
+            ((packedData.x >> 16u) & 0xFFu)
+        ) * (1.0 / 255.0);
+
+        // Expand Reinhard-encoded SH0 base color back to HDR linear radiance
+        rgb = encBase / max(0.02, 1.0 - encBase);
+    }
+
+    if (_GammaToLinear != 0u)
+        rgb = GammaToLinearApprox(rgb);
+
+    // 7. OPTIONAL DYNAMIC RELIGHTING, SHADOW RECEIVING & PLANARITY-AWARE FRESNEL
+    bool hasRelight = (_EnableRelighting != 0u && _RelightStrength > 0.001);
+    bool hasShadow = (_ReceiveShadows != 0u);
+    bool hasHighlight = (_HighlightColor.a > 0.001);
+
+    if (hasRelight || hasShadow || hasHighlight)
+    {
+        float3 worldPos = mul(_MatrixM, float4(modelCenter, 1.0)).xyz;
+        float shadowAtten = hasShadow ? SampleSplatShadow(worldPos) : 1.0;
+
+        float3 worldNormal = float3(0.0, 1.0, 0.0);
+        float3 toCam = float3(0.0, 0.0, 1.0);
+        float planarity = 1.0;
+
+        if (hasRelight || hasHighlight)
+        {
+            float3 localNormal;
+            float sMin, sMid;
+
+            if (scale.x <= scale.y && scale.x <= scale.z)
+            {
+                localNormal = rot[0];
+                sMin = scale.x;
+                sMid = min(scale.y, scale.z);
+            }
+            else if (scale.y <= scale.z)
+            {
+                localNormal = rot[1];
+                sMin = scale.y;
+                sMid = min(scale.x, scale.z);
+            }
+            else
+            {
+                localNormal = rot[2];
+                sMin = scale.z;
+                sMid = min(scale.x, scale.y);
+            }
+            // Gentle planarity weight: only pure needles/spheres (sMin ~= sMid) are attenuated
+            planarity = saturate(1.0 - (sMin / max(sMid, 1e-5)) * 1.15);
+            worldNormal = normalize(mul((float3x3) _MatrixM, localNormal));
+            toCam = normalize(_WorldSpaceCameraPos - worldPos);
+            if (dot(worldNormal, toCam) < 0.0)
+                worldNormal = -worldNormal;
+        }
+        if (hasRelight)
+        {
+            float3 totalLight = _AmbientColor;
+            for (uint li = 0u; li < _LightCount; ++li)
+            {
+                SceneLightData lData = _SceneLightsBuffer[li];
+                float lightShadow = ((int) li == _ShadowLightIndex) ? shadowAtten : 1.0;
+                if (lData.colorAndType.a < 0.5)
+                {
+                    float rawNdotL = saturate(dot(worldNormal, lData.dirAndSpot.xyz));
+                    float ndotl = lerp(0.5, rawNdotL, planarity);
+                    totalLight += lData.colorAndType.rgb * (ndotl * lightShadow);
+                }
+                else
+                {
+                    float3 toLight = lData.posAndRange.xyz - worldPos;
+                    float distSqr = dot(toLight, toLight);
+                    float3 lightDir = toLight * rsqrt(max(distSqr, 1e-6));
+                    float rangeFactor = saturate(1.0 - distSqr * lData.posAndRange.w);
+                    float atten = (rangeFactor * rangeFactor) / (1.0 + distSqr);
+                    if (lData.dirAndSpot.w > 0.0)
+                    {
+                        float cosAngle = dot(lightDir, lData.dirAndSpot.xyz);
+                        float spotCone = smoothstep(lData.dirAndSpot.w, lerp(lData.dirAndSpot.w, 1.0, 0.25), cosAngle);
+                        atten *= spotCone;
+                    }
+                    float rawNdotL = saturate(dot(worldNormal, lightDir));
+                    float ndotl = lerp(0.5, rawNdotL, planarity);
+                    totalLight += lData.colorAndType.rgb * (ndotl * atten * lightShadow);
+                }
+            }
+            float3 relitRgb = rgb * totalLight;
+            rgb = lerp(rgb, relitRgb, _RelightStrength);
+        }
+        else if (hasShadow)
+        {
+            rgb *= shadowAtten;
+        }
+        if (hasHighlight)
+        {
+            float ndotv = saturate(dot(worldNormal, toCam));
+
+            // Crisp silhouette rim without squaring planarity or dimming by base tint alpha
+            float rim = smoothstep(0.42, 0.92, 1.0 - ndotv);
+            float fresnel = (rim * rim) * lerp(0.35, 1.0, planarity);
+
+            float highlightFactor = saturate(0.14 * _HighlightColor.a + fresnel * 0.85);
+            rgb = lerp(rgb, _HighlightColor.rgb * 1.35, highlightFactor);
+        }
+    }
+
+    rgb *= _Brightness;
+    
+    // 8. Pack output into compact 32 bytes (2 x uint4)
+    _ProjectedSplatBuffer[baseOut] = asuint(centerProj);
+    uint packedAxis1 = f32tof16(axis1.x) | (f32tof16(axis1.y) << 16u);
+    uint packedAxis2 = f32tof16(axis2.x) | (f32tof16(axis2.y) << 16u);
+    uint packedUVScale = f32tof16(uvScale);
+    // Reinhard-compress HDR RGB [0..inf) into [0..1) for 8-bit storage without highlight clipping
+    float3 encodedRgb = rgb / (1.0 + max(rgb, 0.0));
+    uint4 qRGBA = (uint4) round(saturate(float4(encodedRgb, alpha)) * 255.0);
+    uint packedColor = qRGBA.r | (qRGBA.g << 8u) | (qRGBA.b << 16u) | (qRGBA.a << 24u);
+    _ProjectedSplatBuffer[baseOut + 1u] = uint4(packedAxis1, packedAxis2, packedUVScale, packedColor);
+}

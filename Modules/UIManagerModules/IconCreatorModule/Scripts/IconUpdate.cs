@@ -124,7 +124,7 @@ namespace tracer
         void Update()
         {
             //if (!m_renderer.isVisible)
-              //  return;
+            //    return;
 
             UpdateTRS();
 

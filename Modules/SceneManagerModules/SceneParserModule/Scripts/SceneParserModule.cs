@@ -862,177 +862,53 @@ private const string WEBP_DLL = "__Internal";
             if (splatRenderer == null || splatRenderer.GpuResource == null || splatRenderer.GpuResource.SplatCount == 0)
                 return -1;
 
+            if (sceneData.gaussianSpaltList == null)
+                sceneData.gaussianSpaltList = new List<SceneManager.GaussianSpaltPackage>();
+
             GsplatRenderer.RenderResource gpuRes = splatRenderer.GpuResource;
+            int count = (int)gpuRes.SplatCount;
+            int shBands = splatRenderer.SHBands;
+            bool hasSH = shBands > 0 && gpuRes.ScaleBuffer != null && gpuRes.SHCentroidsBuffer != null;
 
-            SceneManager.GaussianSpaltPackage gsPack = new SceneManager.GaussianSpaltPackage();
-            gsPack.version = 2;
-            gsPack.count = (int)gpuRes.SplatCount;
-            gsPack.shNbands = splatRenderer.SHBands;
-
-            const float lnScaleMin = -12.0f;
-            const float lnScaleMax = 9.0f;
-            const float lnScaleStep = (lnScaleMax - lnScaleMin) / 254.0f;
-            const float SH_C0 = 0.28209479177387814f;
-
-            // --- TEXTURE DIMENSIONS & BOUNDS ---
-            int texWidth = Mathf.CeilToInt(Mathf.Sqrt(gsPack.count));
-            texWidth = ((texWidth + 63) / 64) * 64;
-            int texHeight = (gsPack.count + texWidth - 1) / texWidth;
-            int totalPixels = texWidth * texHeight;
-
-            Bounds b = gpuRes.Bounds;
-            float3 sogMin = new float3(b.min.x, b.min.y, -b.max.z);
-            float3 sogMax = new float3(b.max.x, b.max.y, -b.min.z);
-
-            float3 logMin = math.sign(sogMin) * math.log(math.abs(sogMin) + 1.0f);
-            float3 logMax = math.sign(sogMax) * math.log(math.abs(sogMax) + 1.0f);
-
-            gsPack.min = new float[] { logMin.x, logMin.y, logMin.z };
-            gsPack.max = new float[] { logMax.x, logMax.y, logMax.z };
-
-            // --- CODEBOOKS RECONSTRUCTION ---
-            gsPack.scalesCodebook = new float[256];
-            gsPack.sh0Codebook = new float[256];
-            gsPack.scalesCodebook[0] = -30.0f;
-
-            for (int k = 0; k < 256; k++)
+            SceneManager.GaussianSpaltPackage gsPack = new SceneManager.GaussianSpaltPackage
             {
-                if (k > 0) gsPack.scalesCodebook[k] = lnScaleMin + (k - 1) * lnScaleStep;
-                gsPack.sh0Codebook[k] = ((k / 255.0f) - 0.5f) / SH_C0;
-            }
+                version = 101,
+                count = count,
+                shBands = hasSH ? shBands : 0,
+                shCentroidCount = hasSH ? gpuRes.SHCentroidsBuffer.count : 0,
+                boundsCenter = gpuRes.Bounds.center,
+                boundsExtents = gpuRes.Bounds.extents
+            };
 
-            // --- PRIMARY ATTRIBUTES GPU READBACK & UNPACKING ---
-            using (NativeArray<uint4> packedSplats = new NativeArray<uint4>(gsPack.count, Allocator.TempJob, NativeArrayOptions.UninitializedMemory))
-            using (NativeArray<Rgba32> meansLow = new NativeArray<Rgba32>(totalPixels, Allocator.TempJob, NativeArrayOptions.ClearMemory))
-            using (NativeArray<Rgba32> meansHigh = new NativeArray<Rgba32>(totalPixels, Allocator.TempJob, NativeArrayOptions.ClearMemory))
-            using (NativeArray<Rgba32> scales = new NativeArray<Rgba32>(totalPixels, Allocator.TempJob, NativeArrayOptions.ClearMemory))
-            using (NativeArray<Rgba32> quats = new NativeArray<Rgba32>(totalPixels, Allocator.TempJob, NativeArrayOptions.ClearMemory))
-            using (NativeArray<Rgba32> sh0 = new NativeArray<Rgba32>(totalPixels, Allocator.TempJob, NativeArrayOptions.ClearMemory))
+            // Read back packed uint4 splats from VRAM and compress on demand (zero persistent RAM overhead)
+            uint4[] rawSplats = new uint4[count];
+            gpuRes.PositionBuffer.GetData(rawSplats);
+            ReadOnlySpan<byte> rawSplatBytes = MemoryMarshal.AsBytes((ReadOnlySpan<uint4>)rawSplats);
+            gsPack.compressedSplats = GsplatCompression.CompressSplats(rawSplatBytes, count);
+
+            if (hasSH)
             {
-                //gpuRes.PositionBuffer.GetData(packedSplats); [SEIM]
+                uint[] rawLabels32 = new uint[count];
+                gpuRes.ScaleBuffer.GetData(rawLabels32);
 
-                var unpackJob = new UnpackSplatsToWebPJob
-                {
-                    PackedSplats = packedSplats,
-                    BoundsMin = logMin,
-                    BoundsMax = logMax,
-                    MeansLow = meansLow,
-                    MeansHigh = meansHigh,
-                    Scales = scales,
-                    Quats = quats,
-                    Sh0 = sh0
-                };
-                unpackJob.Schedule(gsPack.count, 4096).Complete();
+                byte[] rawLabels16 = new byte[count * sizeof(ushort)];
+                Span<ushort> labels16Span = MemoryMarshal.Cast<byte, ushort>(rawLabels16);
+                for (int i = 0; i < count; i++)
+                    labels16Span[i] = (ushort)(rawLabels32[i] & 0xFFFFu);
 
-#if UNITY_WEBGL && !UNITY_EDITOR
-        gsPack.c_meansL = EncodeNativeArrayToLosslessWebP(meansLow, texWidth, texHeight);
-        gsPack.c_meansU = EncodeNativeArrayToLosslessWebP(meansHigh, texWidth, texHeight);
-        gsPack.c_scales = EncodeNativeArrayToLosslessWebP(scales, texWidth, texHeight);
-        gsPack.c_quats  = EncodeNativeArrayToLosslessWebP(quats, texWidth, texHeight);
-        gsPack.c_sh0    = EncodeNativeArrayToLosslessWebP(sh0, texWidth, texHeight);
-#else
-                byte[] bMeansL = null, bMeansU = null, bScales = null, bQuats = null, bSh0 = null;
-                Parallel.Invoke(
-                    () => bMeansL = EncodeNativeArrayToLosslessWebP(meansLow, texWidth, texHeight),
-                    () => bMeansU = EncodeNativeArrayToLosslessWebP(meansHigh, texWidth, texHeight),
-                    () => bScales = EncodeNativeArrayToLosslessWebP(scales, texWidth, texHeight),
-                    () => bQuats = EncodeNativeArrayToLosslessWebP(quats, texWidth, texHeight),
-                    () => bSh0 = EncodeNativeArrayToLosslessWebP(sh0, texWidth, texHeight)
-                );
-                gsPack.c_meansL = bMeansL;
-                gsPack.c_meansU = bMeansU;
-                gsPack.c_scales = bScales;
-                gsPack.c_quats = bQuats;
-                gsPack.c_sh0 = bSh0;
-#endif
-            }
+                gsPack.compressedSHLabels = GsplatCompression.CompressBytes(rawLabels16);
 
-            // Set exact byte sizes for primary streams
-            gsPack.meansLSize = gsPack.c_meansL.Length;
-            gsPack.meansUSize = gsPack.c_meansU.Length;
-            gsPack.scalesSize = gsPack.c_scales.Length;
-            gsPack.quatsSize = gsPack.c_quats.Length;
-            gsPack.sh0Size = gsPack.c_sh0.Length;
-
-            // --- HIGHER SPHERICAL HARMONICS (BANDS 1-3) ---
-            if (gsPack.shNbands > 0 && gpuRes.ScaleBuffer != null && gpuRes.SHCentroidsBuffer != null)
-            {
-                int coeffsPerSplat = (gsPack.shNbands == 1) ? 3 : (gsPack.shNbands == 2) ? 8 : 15;
-                int totalCentroidFloats = gpuRes.SHCentroidsBuffer.count;
-                gsPack.shNcount = totalCentroidFloats / coeffsPerSplat;
-
-                int centW = 64 * coeffsPerSplat;
-                int centH = (gsPack.shNcount + 63) / 64;
-
-                uint[] rawLabels = new uint[gsPack.count];
-                float4[] rawCentroids = new float4[totalCentroidFloats];
-
-                gpuRes.ScaleBuffer.GetData(rawLabels);
+                float4[] rawCentroids = new float4[gsPack.shCentroidCount];
                 gpuRes.SHCentroidsBuffer.GetData(rawCentroids);
-
-                NativeArray<Rgba32> centPixels = new NativeArray<Rgba32>(centW * centH, Allocator.TempJob, NativeArrayOptions.ClearMemory);
-                NativeArray<Rgba32> labelPixels = new NativeArray<Rgba32>(totalPixels, Allocator.TempJob, NativeArrayOptions.ClearMemory);
-
-                try
-                {
-                    float shMin = float.MaxValue;
-                    float shMax = float.MinValue;
-                    for (int c = 0; c < totalCentroidFloats; c++)
-                    {
-                        float3 v = rawCentroids[c].xyz;
-                        shMin = Mathf.Min(shMin, Mathf.Min(v.x, Mathf.Min(v.y, v.z)));
-                        shMax = Mathf.Max(shMax, Mathf.Max(v.x, Mathf.Max(v.y, v.z)));
-                    }
-                    if (shMax <= shMin) shMax = shMin + 1e-5f;
-
-                    gsPack.shNcodebook = new float[256];
-                    float shStep = (shMax - shMin) / 255.0f;
-                    for (int k = 0; k < 256; k++) gsPack.shNcodebook[k] = shMin + k * shStep;
-
-                    float[] shRubSigns = { 1f, -1f, 1f, 1f, -1f, 1f, -1f, 1f, 1f, -1f, 1f, -1f, 1f, -1f, 1f };
-                    for (int cluster = 0; cluster < gsPack.shNcount; cluster++)
-                    {
-                        int py = cluster / 64;
-                        int px = cluster % 64;
-                        for (int k = 0; k < coeffsPerSplat; k++)
-                        {
-                            float3 val = rawCentroids[cluster * coeffsPerSplat + k].xyz * shRubSigns[k];
-                            byte cr = (byte)Mathf.Clamp(Mathf.RoundToInt((val.x - shMin) / shStep), 0, 255);
-                            byte cg = (byte)Mathf.Clamp(Mathf.RoundToInt((val.y - shMin) / shStep), 0, 255);
-                            byte cb = (byte)Mathf.Clamp(Mathf.RoundToInt((val.z - shMin) / shStep), 0, 255);
-                            centPixels[py * centW + (px * coeffsPerSplat + k)] = new Rgba32(cr, cg, cb, 255);
-                        }
-                    }
-
-                    for (int i = 0; i < gsPack.count; i++)
-                    {
-                        uint lbl = rawLabels[i];
-                        labelPixels[i] = new Rgba32((byte)(lbl & 0xFFu), (byte)((lbl >> 8) & 0xFFu), 0, 255);
-                    }
-
-                    gsPack.c_shNcentroids = EncodeNativeArrayToLosslessWebP(centPixels, centW, centH);
-                    gsPack.c_shNlables = EncodeNativeArrayToLosslessWebP(labelPixels, texWidth, texHeight);
-                    gsPack.shNcentroidsSize = gsPack.c_shNcentroids.Length;
-                    gsPack.shNlablesSize = gsPack.c_shNlables.Length;
-                }
-                finally
-                {
-                    if (centPixels.IsCreated) centPixels.Dispose();
-                    if (labelPixels.IsCreated) labelPixels.Dispose();
-                }
+                gsPack.compressedCentroids = GsplatCompression.CompressBytes(MemoryMarshal.AsBytes((ReadOnlySpan<float4>)rawCentroids));
             }
             else
             {
-                gsPack.shNcount = 0;
-                gsPack.shNcodebook = Array.Empty<float>();
-                gsPack.c_shNcentroids = Array.Empty<byte>();
-                gsPack.c_shNlables = Array.Empty<byte>();
-                gsPack.shNcentroidsSize = 0;
-                gsPack.shNlablesSize = 0;
+                gsPack.compressedSHLabels = Array.Empty<byte>();
+                gsPack.compressedCentroids = Array.Empty<byte>();
             }
 
             sceneData.gaussianSpaltList.Add(gsPack);
-
             return sceneData.gaussianSpaltList.Count - 1;
         }
 

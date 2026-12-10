@@ -35,12 +35,8 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using Unity.Collections;
-using Unity.Jobs;
-using Unity.Burst;
 using Unity.Mathematics;
 using UnityEngine;
-//using WebP;
-using Unity.Collections.LowLevel.Unsafe;
 using static tracer.AbstractParameter;
 using static tracer.SceneManager;
 
@@ -52,18 +48,6 @@ namespace tracer
     //!
     public class SceneCreatorModule : SceneManagerModule
     {
-#if (UNITY_IOS || UNITY_WEBGL) && !UNITY_EDITOR
-private const string WEBP_DLL = "__Internal";
-#else
-        private const string WEBP_DLL = "webp";
-#endif
-
-        [DllImport(WEBP_DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int WebPGetInfo(IntPtr data, UIntPtr dataSize, out int width, out int height);
-
-        [DllImport(WEBP_DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern IntPtr WebPDecodeRGBAInto(IntPtr data, UIntPtr dataSize, IntPtr outputBuffer, UIntPtr outputBufferSize, int outputStride);
-
         //! The list storing all Unity gameObjects in scene.
         private List<GameObject> gameObjectList = new List<GameObject>();
 
@@ -514,57 +498,109 @@ private const string WEBP_DLL = "__Internal";
             }
         }
 
-        readonly struct Rgba32
+        public static class GsplatImportancePruner
         {
-            public readonly byte R, G, B, A;
-            public Rgba32(byte r, byte g, byte b, byte a) { R = r; G = g; B = b; A = a; }
-        }
-
-        const float Sqrt2 = 1.4142135623730951f;
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static float Unlog(float value)
-        {
-            if (value == 0f) return 0f;
-
-            // Using positive/negative sign branching instead of heavy Mathf.Sign object boundary crossings
-            return value > 0f ? (Mathf.Exp(value) - 1f) : -(Mathf.Exp(-value) - 1f);
-        }
-
-        private static unsafe NativeArray<Rgba32> DecompressWebPToNativeArray(byte[] packedBytes, ref int width, ref int height)
-        {
-            if (packedBytes == null || packedBytes.Length == 0)
-                return default;
-
-            fixed (byte* srcPtr = packedBytes)
+            public static int PruneInPlace(NativeArray<uint4> packedSplats, NativeArray<uint> shLabels, int totalCount, float keepRatio)
             {
-                UIntPtr srcSize = (UIntPtr)packedBytes.Length;
+                if (!packedSplats.IsCreated || totalCount <= 0)
+                    return 0;
 
-                // 1. Read exact dimensions directly from WebP header
-                if (WebPGetInfo((IntPtr)srcPtr, srcSize, out width, out height) == 0)
-                    throw new InvalidDataException("[SplatParser] Invalid WebP header.");
+                keepRatio = Mathf.Clamp(keepRatio, 0.05f, 1.0f);
+                if (keepRatio >= 0.999f)
+                    return totalCount;
 
-                int pixelCount = width * height;
-                int stride = width * 4;
-                int totalBytes = pixelCount * 4;
+                int targetCount = Mathf.Max(1, Mathf.RoundToInt(totalCount * keepRatio));
 
-                // 2. Allocate persistent unmanaged NativeArray
-                NativeArray<Rgba32> nativePixels = new NativeArray<Rgba32>(pixelCount, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
-                void* dstPtr = nativePixels.GetUnsafePtr();
-
-                // 3. Decode C++ libwebp stream directly into the NativeArray memory (Zero GC, Zero memcpy!)
-                IntPtr result = WebPDecodeRGBAInto((IntPtr)srcPtr, srcSize, (IntPtr)dstPtr, (UIntPtr)totalBytes, stride);
-
-                if (result == IntPtr.Zero)
+                // 1. Precompute 256 scale values once (avoids 22M Exp calls)
+                NativeArray<float> scaleLUT = new NativeArray<float>(256, Allocator.Temp);
+                scaleLUT[0] = 0f;
+                float lnScaleStep = (9.0f - (-12.0f)) / 254.0f;
+                for (int i = 1; i < 256; i++)
                 {
-                    nativePixels.Dispose();
-                    throw new InvalidDataException("[SplatParser] Failed to decode WebP stream directly into NativeArray.");
+                    scaleLUT[i] = Mathf.Exp(-12.0f + (i - 1) * lnScaleStep);
                 }
 
-                return nativePixels;
+                // 2. Compute 2D surface-weighted opacity scores & 2048-bin histogram
+                NativeArray<float> scores = new NativeArray<float>(totalCount, Allocator.Temp);
+                NativeArray<int> histogram = new NativeArray<int>(2048, Allocator.Temp);
+                int nonZeroCount = 0;
+
+                for (int i = 0; i < totalCount; i++)
+                {
+                    uint4 p = packedSplats[i];
+                    float alpha = ((p.x >> 24) & 0xFFu) * (1f / 255f);
+                    if (alpha <= (1f / 255f))
+                        continue;
+
+                    float sx = scaleLUT[(int)(p.w & 0xFFu)];
+                    float sy = scaleLUT[(int)((p.w >> 8) & 0xFFu)];
+                    float sz = scaleLUT[(int)((p.w >> 16) & 0xFFu)];
+
+                    float area = (sx * sy) + (sy * sz) + (sx * sz);
+                    float score = alpha * area;
+
+                    if (score > 0f)
+                    {
+                        scores[i] = score;
+                        int bucket = (BitConverter.SingleToInt32Bits(score) >> 20) & 0x7FF;
+                        histogram[bucket]++;
+                        nonZeroCount++;
+                    }
+                }
+
+                int keptCount;
+                if (nonZeroCount <= targetCount)
+                {
+                    keptCount = CompactNativeArrays(packedSplats, shLabels, scores, 0f, totalCount);
+                }
+                else
+                {
+                    int accumulated = 0;
+                    int cutoffBucket = 0;
+                    for (int b = 2047; b >= 0; b--)
+                    {
+                        accumulated += histogram[b];
+                        if (accumulated >= targetCount)
+                        {
+                            cutoffBucket = b;
+                            break;
+                        }
+                    }
+
+                    float minThreshold = BitConverter.Int32BitsToSingle(cutoffBucket << 20);
+                    keptCount = CompactNativeArrays(packedSplats, shLabels, scores, minThreshold, totalCount);
+                }
+
+                scaleLUT.Dispose();
+                scores.Dispose();
+                histogram.Dispose();
+
+                Debug.Log($"[GsplatPruner] Pruned {totalCount:N0} -> {keptCount:N0} splats ({(keptCount * 100f / totalCount):F1}% kept).");
+                return keptCount;
+            }
+
+            private static int CompactNativeArrays(NativeArray<uint4> packedSplats, NativeArray<uint> shLabels, NativeArray<float> scores, float minThreshold, int totalCount)
+            {
+                bool hasSH = shLabels.IsCreated && shLabels.Length >= totalCount;
+                int writeIdx = 0;
+
+                for (int readIdx = 0; readIdx < totalCount; readIdx++)
+                {
+                    if (scores[readIdx] > minThreshold)
+                    {
+                        if (writeIdx != readIdx)
+                        {
+                            packedSplats[writeIdx] = packedSplats[readIdx];
+                            if (hasSH)
+                                shLabels[writeIdx] = shLabels[readIdx];
+                        }
+                        writeIdx++;
+                    }
+                }
+
+                return writeIdx;
             }
         }
-
 
         //!
         //!
@@ -576,262 +612,87 @@ private const string WEBP_DLL = "__Internal";
 
             SceneGplatResourceList.Capacity = Math.Max(SceneGplatResourceList.Capacity, SceneGplatResourceList.Count + sceneData.gaussianSpaltList.Count);
 
-            const float lnScaleMin = -12.0f;
-            const float lnScaleMax = 9.0f;
-            const float invLnScaleStep = 254.0f / (lnScaleMax - lnScaleMin);
-            const float SH_C0 = 0.28209479177387814f;
+            // PlayCanvas / Unity (-X, -Y, -Z): negates odd SH degrees (Band 1 & Band 3)
+            float[] shUnitySigns = { -1f, -1f, -1f, 1f, 1f, 1f, 1f, 1f, -1f, -1f, -1f, -1f, -1f, -1f, -1f };
+            float[] shOpenCvSigns = { -1f, 1f, -1f, 1f, -1f, 1f, -1f, 1f, -1f, 1f, -1f, 1f, -1f, 1f, -1f };
+            float[] shRubSigns = { 1f, -1f, 1f, 1f, -1f, 1f, -1f, 1f, 1f, -1f, 1f, -1f, 1f, -1f, 1f };
 
             foreach (GaussianSpaltPackage gsPack in sceneData.gaussianSpaltList)
             {
-                if (gsPack == null || gsPack.count <= 0) continue;
+                if (gsPack == null || gsPack.count <= 0 || gsPack.compressedSplats == null || gsPack.compressedSplats.Length == 0)
+                    continue;
 
                 int count = gsPack.count;
-                int version = gsPack.version;
 
-                // 1. Build 256-entry lookup tables for scales and SH0 base colors
-                NativeArray<byte> scaleRemapLUT = new NativeArray<byte>(256, Allocator.TempJob);
-                NativeArray<byte> colorRemapLUT = new NativeArray<byte>(256, Allocator.TempJob);
+                // 1. Decompress & re-interleave splats directly into NativeArray<uint4>
+                NativeArray<uint4> packedSplats = new NativeArray<uint4>(count, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
+                GsplatCompression.DecompressSplatsToNative(gsPack.compressedSplats, packedSplats, count);
 
-                bool hasScaleCB = gsPack.scalesCodebook != null && gsPack.scalesCodebook.Length >= 256;
-                bool hasColorCB = gsPack.sh0Codebook != null && gsPack.sh0Codebook.Length >= 256;
-
-                for (int k = 0; k < 256; k++)
-                {
-                    if (hasScaleCB)
-                    {
-                        float logScale = gsPack.scalesCodebook[k];
-                        int mappedIdx = Mathf.RoundToInt((logScale - lnScaleMin) * invLnScaleStep) + 1;
-                        scaleRemapLUT[k] = (byte)Mathf.Clamp(mappedIdx, 1, 255);
-                    }
-                    else scaleRemapLUT[k] = (byte)k;
-
-                    if (hasColorCB)
-                    {
-                        float cVal = 0.5f + SH_C0 * gsPack.sh0Codebook[k];
-                        colorRemapLUT[k] = (byte)Mathf.Clamp(Mathf.RoundToInt(cVal * 255f), 0, 255);
-                    }
-                    else colorRemapLUT[k] = (byte)k;
-                }
-
-                // 2. Decompress primary WebP attribute textures into unmanaged native arrays
-                int width = 0, height = 0;
-                NativeArray<Rgba32> meansLow = DecompressWebPToNativeArray(gsPack.c_meansL, ref width, ref height);
-                NativeArray<Rgba32> meansHigh = DecompressWebPToNativeArray(gsPack.c_meansU, ref width, ref height);
-                NativeArray<Rgba32> scales = DecompressWebPToNativeArray(gsPack.c_scales, ref width, ref height);
-                NativeArray<Rgba32> quats = DecompressWebPToNativeArray(gsPack.c_quats, ref width, ref height);
-                NativeArray<Rgba32> sh0 = DecompressWebPToNativeArray(gsPack.c_sh0, ref width, ref height);
-
-                NativeArray<uint4> packedSplats = new NativeArray<uint4>(count, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
-                NativeArray<float3> positionsOut = new NativeArray<float3>(count, Allocator.TempJob, NativeArrayOptions.UninitializedMemory);
-
-                float3 boundsMinVec = new float3(gsPack.min[0], gsPack.min[1], gsPack.min[2]);
-                float3 boundsMaxVec = new float3(gsPack.max[0], gsPack.max[1], gsPack.max[2]);
-
-                // 3. Schedule parallel worker job to pack 16-byte splat records across CPU cores
-                var packJob = new PackSplatsJob
-                {
-                    MeansLow = meansLow,
-                    MeansHigh = meansHigh,
-                    Scales = scales,
-                    Quats = quats,
-                    Sh0 = sh0,
-                    ScaleRemapLUT = scaleRemapLUT,
-                    ColorRemapLUT = colorRemapLUT,
-                    MeansMin = boundsMinVec,
-                    MeansMax = boundsMaxVec,
-                    IsVersion2 = (version == 2),
-                    PackedSplats = packedSplats,
-                };
-
-                JobHandle packHandle = packJob.Schedule(count, 4096);
-
-                // 4. Conditionally decode higher Spherical Harmonics (Bands 1 to 3) if present
                 NativeArray<uint> packedSHLabels = default;
                 NativeArray<float4> unpackedSHCentroids = default;
-                NativeArray<Rgba32> shLabels = default;
-                JobHandle shLabelsHandle = default;
 
-                if (gsPack.c_shNcentroids != null && gsPack.c_shNcentroids.Length > 0 &&
-                    gsPack.c_shNlables != null && gsPack.c_shNlables.Length > 0)
+                if (gsPack.shBands > 0 &&
+                    gsPack.compressedSHLabels != null && gsPack.compressedSHLabels.Length > 0 &&
+                    gsPack.compressedCentroids != null && gsPack.compressedCentroids.Length > 1025 &&
+                    gsPack.shCentroidCount > 0)
                 {
-                    int centW = 0, centH = 0, lblW = 0, lblH = 0;
-                    NativeArray<Rgba32> shCentroids = DecompressWebPToNativeArray(gsPack.c_shNcentroids, ref centW, ref centH);
-                    shLabels = DecompressWebPToNativeArray(gsPack.c_shNlables, ref lblW, ref lblH);
+                    // 2. Decompress 16-bit SH cluster labels and widen to uint32 for GPU buffer
+                    byte[] rawLabelsBytes = new byte[count * sizeof(ushort)];
+                    GsplatCompression.DecompressBytes(gsPack.compressedSHLabels, rawLabelsBytes);
+                    ReadOnlySpan<ushort> labels16 = MemoryMarshal.Cast<byte, ushort>(rawLabelsBytes);
 
-                    // Detect SH degree from centroid atlas width
-                    int detectedShBands = centW switch { 192 => 1, 512 => 2, 960 => 3, _ => 0 };
-                    int coeffsPerSplat = (detectedShBands == 1) ? 3 : (detectedShBands == 2) ? 8 : (detectedShBands == 3) ? 15 : 0;
+                    packedSHLabels = new NativeArray<uint>(count, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
+                    for (int i = 0; i < count; i++)
+                        packedSHLabels[i] = labels16[i];
 
-                    if (detectedShBands > 0 && coeffsPerSplat > 0)
+                    // 3. Reconstruct float4 SH centroids from 1024-byte codebook + LZ4-compressed 3-byte RGB indices
+                    unpackedSHCentroids = new NativeArray<float4>(gsPack.shCentroidCount, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
+
+                    bool centroidIsOpenCV = gsPack.compressedCentroids[0] != 0;
+                    ReadOnlySpan<float> codebook = MemoryMarshal.Cast<byte, float>(gsPack.compressedCentroids.AsSpan(1, 1024));
+
+                    byte[] rawRgb = new byte[gsPack.shCentroidCount * 3];
+                    GsplatCompression.DecompressRGB(gsPack.compressedCentroids.AsSpan(1025), rawRgb, gsPack.shCentroidCount);
+
+                    byte centroidCoordMode = gsPack.compressedCentroids[0];
+                    int coeffsPerSplat = (gsPack.shBands == 1) ? 3 : (gsPack.shBands == 2) ? 8 : 15;
+                    float[] activeSigns = (centroidCoordMode == 1) ? shOpenCvSigns
+                                        : (centroidCoordMode == 2) ? shRubSigns
+                                        : shUnitySigns;
+
+                    for (int c = 0; c < gsPack.shCentroidCount; c++)
                     {
-                        int totalPaletteEntries = 64 * centH;
-                        unpackedSHCentroids = new NativeArray<float4>(totalPaletteEntries * coeffsPerSplat, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
-                        packedSHLabels = new NativeArray<uint>(count, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
-
-                        // Schedule parallel job for 16-bit cluster label extraction
-                        var labelsJob = new PackShLabelsJob
-                        {
-                            ShLabels = shLabels,
-                            PackedSHLabels = packedSHLabels
-                        };
-                        shLabelsHandle = labelsJob.Schedule(count, 4096);
-
-                        bool hasShNCB = gsPack.shNcodebook != null && gsPack.shNcodebook.Length >= 256;
-
-                        // Sign flips matching SourceCoordinates.RUB to Unity left-handed conversion
-                        float[] shRubSigns = { 1f, -1f, 1f, 1f, -1f, 1f, -1f, 1f, 1f, -1f, 1f, -1f, 1f, -1f, 1f };
-
-                        // Decode SH cluster centroids with vertical row flip matching WebP bottom-up layout
-                        for (int paletteY = 0; paletteY < centH; paletteY++)
-                        {
-                            for (int paletteX = 0; paletteX < 64; paletteX++)
-                            {
-                                int clusterIdx = paletteY * 64 + paletteX;
-                                for (int k = 0; k < coeffsPerSplat; k++)
-                                {
-                                    int srcPixelIdx = paletteY * centW + (paletteX * coeffsPerSplat + k);
-                                    if (srcPixelIdx >= shCentroids.Length) continue;
-
-                                    Rgba32 cp = shCentroids[srcPixelIdx];
-                                    float sign = shRubSigns[k];
-
-                                    float cx = sign * (hasShNCB ? gsPack.shNcodebook[cp.R] : (cp.R / 255f * 2f - 1f));
-                                    float cy = sign * (hasShNCB ? gsPack.shNcodebook[cp.G] : (cp.G / 255f * 2f - 1f));
-                                    float cz = sign * (hasShNCB ? gsPack.shNcodebook[cp.B] : (cp.B / 255f * 2f - 1f));
-
-                                    unpackedSHCentroids[clusterIdx * coeffsPerSplat + k] = new float4(cx, cy, cz, 0f);
-                                }
-                            }
-                        }
+                        float sign = activeSigns[c % coeffsPerSplat];
+                        int b3 = c * 3;
+                        unpackedSHCentroids[c] = new float4(
+                            sign * codebook[rawRgb[b3]],
+                            sign * codebook[rawRgb[b3 + 1]],
+                            sign * codebook[rawRgb[b3 + 2]],
+                            0f
+                        );
                     }
-                    shCentroids.Dispose();
                 }
 
-                // Wait for all scheduled worker jobs to complete
-                packHandle.Complete();
-                if (shLabels.IsCreated)
-                {
-                    shLabelsHandle.Complete();
-                    shLabels.Dispose();
-                }
+#if UNITY_WEBGL && !UNITY_EDITOR
+                float keepRatio = 0.65f;
+#else
+                float keepRatio = 1.0f;
+#endif
+                Debug.Log("Splar ratio: " + keepRatio);
+                int finalCount = GsplatImportancePruner.PruneInPlace(packedSplats, packedSHLabels, count, keepRatio);
 
-                // 5. Compute world-space bounding box from header limits
-                float3 bMin = boundsMinVec;
-                float3 bMax = boundsMaxVec;
-                if (version == 2)
-                {
-                    bMin = math.sign(bMin) * (math.exp(math.abs(bMin)) - 1.0f);
-                    bMax = math.sign(bMax) * (math.exp(math.abs(bMax)) - 1.0f);
-                }
-                Vector3 finalMin = new Vector3(bMin.x, bMin.y, -bMax.z);
-                Vector3 finalMax = new Vector3(bMax.x, bMax.y, -bMin.z);
-                Bounds bounds = new Bounds((finalMin + finalMax) * 0.5f, finalMax - finalMin);
 
-                // 6. Upload packed buffers to GPU and dispose temporary unmanaged memory
-                GsplatRenderer.RenderResource gpuResource = new GsplatRenderer.RenderResource(packedSplats, packedSHLabels, unpackedSHCentroids, count, bounds);
+                Bounds bounds = new Bounds(gsPack.boundsCenter, gsPack.boundsExtents * 2f);
+
+                GsplatRenderer.RenderResource gpuResource = new GsplatRenderer.RenderResource(packedSplats, packedSHLabels, unpackedSHCentroids, finalCount, bounds);
                 SceneGplatResourceList.Add(gpuResource);
 
-                scaleRemapLUT.Dispose();
-                colorRemapLUT.Dispose();
-                meansLow.Dispose();
-                meansHigh.Dispose();
-                scales.Dispose();
-                quats.Dispose();
-                sh0.Dispose();
                 packedSplats.Dispose();
-                positionsOut.Dispose();
-
                 if (packedSHLabels.IsCreated) packedSHLabels.Dispose();
                 if (unpackedSHCentroids.IsCreated) unpackedSHCentroids.Dispose();
             }
         }
 
-        [BurstCompile(FloatPrecision.Standard, FloatMode.Fast)]
-        private struct PackSplatsJob : IJobParallelFor
-        {
-            [ReadOnly] public NativeArray<Rgba32> MeansLow;
-            [ReadOnly] public NativeArray<Rgba32> MeansHigh;
-            [ReadOnly] public NativeArray<Rgba32> Scales;
-            [ReadOnly] public NativeArray<Rgba32> Quats;
-            [ReadOnly] public NativeArray<Rgba32> Sh0;
-
-            [ReadOnly] public NativeArray<byte> ScaleRemapLUT;
-            [ReadOnly] public NativeArray<byte> ColorRemapLUT;
-
-            public float3 MeansMin;
-            public float3 MeansMax;
-            public bool IsVersion2;
-
-            [WriteOnly] public NativeArray<uint4> PackedSplats;
-
-            public void Execute(int i)
-            {
-                Rgba32 low = MeansLow[i];
-                Rgba32 high = MeansHigh[i];
-                Rgba32 scalePixel = Scales[i];
-                Rgba32 quatPixel = Quats[i];
-                Rgba32 colorPixel = Sh0[i];
-
-                // 1. Vectorized Position Reconstruction (SIMD)
-                float3 t = new float3(
-                    ((high.R << 8) | low.R) / 65535f,
-                    ((high.G << 8) | low.G) / 65535f,
-                    ((high.B << 8) | low.B) / 65535f
-                );
-
-                float3 n = math.lerp(MeansMin, MeansMax, t);
-
-                if (IsVersion2)
-                {
-                    // Fast vectorized Unlog: sign(n) * (exp(|n|) - 1)
-                    n = math.sign(n) * (math.exp(math.abs(n)) - 1.0f);
-                }
-
-                float3 position = new float3(n.x, n.y, -n.z);
-
-                // Hardware SIMD conversion from float3 to 16-bit half-floats
-                uint3 halfPos = math.f32tof16(position);
-
-                // 2. Word 0: Base colors via LUT + Alpha
-                byte r = ColorRemapLUT[colorPixel.R];
-                byte g = ColorRemapLUT[colorPixel.G];
-                byte b = ColorRemapLUT[colorPixel.B];
-                uint word0 = (uint)r | ((uint)g << 8) | ((uint)b << 16) | ((uint)colorPixel.A << 24);
-
-                // 3. Word 1 & Word 2: Half-float Positions + Quat R & G
-                uint word1 = halfPos.x | (halfPos.y << 16);
-                uint word2 = halfPos.z | ((uint)quatPixel.R << 16) | ((uint)quatPixel.G << 24);
-
-                // 4. Word 3: Exact Scale indices + Quat B (6-bit) + Quat Alpha-Mode (2-bit)
-                byte sx = ScaleRemapLUT[scalePixel.R];
-                byte sy = ScaleRemapLUT[scalePixel.G];
-                byte sz = ScaleRemapLUT[scalePixel.B];
-
-                uint quatB6 = ((uint)quatPixel.B >> 2) & 0x3Fu;
-                uint quatMode2 = (uint)quatPixel.A & 0x03u;
-
-                uint word3 = (uint)sx |
-                             ((uint)sy << 8) |
-                             ((uint)sz << 16) |
-                             (quatB6 << 24) |
-                             (quatMode2 << 30);
-
-                PackedSplats[i] = new uint4(word0, word1, word2, word3);
-            }
-        }
-
-        [BurstCompile]
-        private struct PackShLabelsJob : IJobParallelFor
-        {
-            [ReadOnly] public NativeArray<Rgba32> ShLabels;
-            [WriteOnly] public NativeArray<uint> PackedSHLabels;
-
-            public void Execute(int i)
-            {
-                Rgba32 lp = ShLabels[i];
-                PackedSHLabels[i] = (uint)lp.R | ((uint)lp.G << 8);
-            }
-        }
 
         // Cache the layer index globally to eliminate heavy string-lookups inside the recursive loop
         private static readonly int LodMixedLayer = LayerMask.NameToLayer("LodMixed");

@@ -87,30 +87,33 @@ void CalcDepth(uint3 id : SV_DispatchThreadID)
 
     // 2. Evaluate view-space depth
     float3 viewPos = mul(_MatrixMV, float4(pos, 1.0)).xyz;
-    float distSqr = dot(viewPos, viewPos);
+    float distSqr = max(0.0, dot(viewPos, viewPos));
 
     // 3. Write positive float distance directly (KEY_FLOAT mode in SortCommon expects raw float!)
-    // Since #define SHOULD_ASCEND is disabled, DeviceRadixSort automatically sorts descending (Back-to-Front)!
-    b_sort[idx] = distSqr;
+    b_sort[idx] = asuint(distSqr);
     b_sortPayload[idx] = idx;
 
     // 4. Pre-evaluate view-dependent SH color once per splat (Bands 1-3)
     if (_SHDegree > 0)
     {
-        half3 baseRgb = half3(
+        half3 encBase = half3(
             (word.x & 0xFFu),
             ((word.x >> 8u) & 0xFFu),
             ((word.x >> 16u) & 0xFFu)
-        ) * (half)(1.0 / 255.0);
+        ) * (half) (1.0 / 255.0);
 
-        half3 dir = (half3)normalize(mul(viewPos, (float3x3)_MatrixMV));
-        dir.z = -dir.z;
+        // Expand Reinhard-encoded SH0 base color back to HDR linear radiance
+        half3 baseRgb = encBase / max((half) 0.02, (half) 1.0 - encBase);
+
+        half3 dir = (half3)normalize(mul(-viewPos, (float3x3)_MatrixMV));
+        dir = half3(-dir.x, -dir.y, -dir.z);
 
         uint labelIdx = _ScaleBuffer[idx];
-        half3 finalRgb = max((half)0.0, baseRgb + EvalSH_Compute(labelIdx, dir, _SHDegree));
+        half3 finalRgb = max((half) 0.0, baseRgb + EvalSH_Compute(labelIdx, dir, _SHDegree));
 
-        // Pack into 10-10-10 bits with [0.0 .. 2.0] HDR range
-        uint3 qRgb = (uint3)round(saturate(finalRgb * (half)0.5) * (half)1023.0);
+        // Reinhard-encode HDR SH color into [0..1) so values > 2.0 (e.g. 4x / 16x) do not clip
+        half3 encShRgb = finalRgb / ((half) 1.0 + finalRgb);
+        uint3 qRgb = (uint3) round(saturate(encShRgb) * (half) 1023.0);
         _EvaluatedColorBuffer[idx] = qRgb.r | (qRgb.g << 10u) | (qRgb.b << 20u);
     }
 }
