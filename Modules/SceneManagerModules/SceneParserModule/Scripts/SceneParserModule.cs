@@ -32,7 +32,6 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading.Tasks;
 using Unity.Burst;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
@@ -47,18 +46,6 @@ namespace tracer
     //!
     public class SceneParserModule : SceneManagerModule
     {
-#if (UNITY_IOS || UNITY_WEBGL) && !UNITY_EDITOR
-private const string WEBP_DLL = "__Internal";
-#else
-        private const string WEBP_DLL = "webp";
-#endif
-
-        [DllImport(WEBP_DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern UIntPtr WebPEncodeLosslessRGBA(IntPtr rgba, int width, int height, int stride, out IntPtr output);
-
-        [DllImport(WEBP_DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern void WebPFree(IntPtr ptr);
-
         //!
         //! The scenes root transform.
         //!
@@ -177,6 +164,16 @@ private const string WEBP_DLL = "__Internal";
                         {
                             sceneObject = SceneObject.Attach(gameObject, networkManager.cID);
                             manager.simpleSceneObjectList.Add((SceneObject)sceneObject);
+                        }
+                }
+                else if (trans.GetComponent<GsplatRenderer>() != null)
+                {
+                    node = ParseGaussianSplat(trans, ref sceneData);
+                    if (gameObject.tag == "editable")
+                        if (core.isServer && !sceneObject)
+                        {
+                            sceneObject = SceneObjectGSplat.Attach(gameObject, networkManager.cID);
+                            manager.simpleSceneObjectList.Add(sceneObject);
                         }
                 }
                 else if (trans.GetComponent<SkinnedMeshRenderer>() != null)
@@ -321,6 +318,22 @@ private const string WEBP_DLL = "__Internal";
             }
 
             return nodeGeo;
+        }
+
+        //!
+        //! Function for creating a TRACER gaussian splat node out of an Unity object.
+        //!
+        //! @param location The transform from the Unity gaussian splat object.
+        //! @param sceneData A reference to the structure that will store the serialised scene data. 
+        //! @return Created scene node.
+        //!
+        private SceneManager.SceneNode ParseGaussianSplat(Transform location, ref SceneManager.SceneDataHandler.SceneData sceneData)
+        {
+            GsplatRenderer splatRenderer = location.GetComponent<GsplatRenderer>();
+            SceneManager.SceneNodeSplat nodeSplat = new SceneManager.SceneNodeSplat();
+            nodeSplat.gsId = processGaussianSplats(splatRenderer, ref sceneData);
+            nodeSplat.shDegree = splatRenderer != null ? splatRenderer.SHBands : 0;
+            return nodeSplat;
         }
 
         //!
@@ -728,137 +741,28 @@ private const string WEBP_DLL = "__Internal";
             return sceneData.objectList.Count - 1;
         }
 
-        [StructLayout(LayoutKind.Sequential, Size = 4)]
-        public struct Rgba32
-        {
-            public byte R, G, B, A;
-            public Rgba32(byte r, byte g, byte b, byte a) { R = r; G = g; B = b; A = a; }
-        }
-
-        private static unsafe byte[] EncodeNativeArrayToLosslessWebP(NativeArray<Rgba32> pixels, int width, int height)
-        {
-            if (!pixels.IsCreated || pixels.Length == 0)
-                return Array.Empty<byte>();
-
-            void* srcPtr = pixels.GetUnsafeReadOnlyPtr();
-            int stride = width * 4;
-
-            UIntPtr encodedSize = WebPEncodeLosslessRGBA((IntPtr)srcPtr, width, height, stride, out IntPtr outputPtr);
-            if (encodedSize == UIntPtr.Zero || outputPtr == IntPtr.Zero)
-                throw new InvalidOperationException("[SplatExporter] Failed to encode lossless WebP stream.");
-
-            try
-            {
-                int size = (int)encodedSize;
-                byte[] managedBytes = new byte[size];
-                Marshal.Copy(outputPtr, managedBytes, 0, size);
-                return managedBytes;
-            }
-            finally
-            {
-                WebPFree(outputPtr);
-            }
-        }
-
-        [BurstCompile(FloatPrecision = FloatPrecision.Standard, FloatMode = FloatMode.Fast)]
-        private struct UnpackSplatsToWebPJob : IJobParallelFor
-        {
-            [ReadOnly] public NativeArray<uint4> PackedSplats;
-
-            public float3 BoundsMin;
-            public float3 BoundsMax;
-
-            [WriteOnly] public NativeArray<Rgba32> MeansLow;
-            [WriteOnly] public NativeArray<Rgba32> MeansHigh;
-            [WriteOnly] public NativeArray<Rgba32> Scales;
-            [WriteOnly] public NativeArray<Rgba32> Quats;
-            [WriteOnly] public NativeArray<Rgba32> Sh0;
-
-            public void Execute(int i)
-            {
-                uint4 word = PackedSplats[i];
-
-                // 1. Base Colors & Alpha (Direct 1:1 mapping with identity SH0 codebook)
-                byte r = (byte)(word.x & 0xFFu);
-                byte g = (byte)((word.x >> 8) & 0xFFu);
-                byte b = (byte)((word.x >> 16) & 0xFFu);
-                byte a = (byte)((word.x >> 24) & 0xFFu);
-                Sh0[i] = new Rgba32 { R = r, G = g, B = b, A = a };
-
-                // 2. Positions: Half-float -> Unity Space -> SOG Right-Handed -> Log-Space -> 16-bit Quantized
-                uint3 halfPos = new uint3(word.y & 0xFFFFu, (word.y >> 16) & 0xFFFFu, word.z & 0xFFFFu);
-                float3 unityPos = math.f16tof32(halfPos);
-                float3 sogPos = new float3(unityPos.x, unityPos.y, -unityPos.z);
-
-                // Forward SOG v2 log-transform: sign(v) * ln(|v| + 1)
-                float3 logPos = math.sign(sogPos) * math.log(math.abs(sogPos) + 1.0f);
-                float3 extent = math.max(BoundsMax - BoundsMin, new float3(1e-6f));
-                float3 normPos = math.clamp((logPos - BoundsMin) / extent, 0.0f, 1.0f);
-
-                uint3 qPos = (uint3)math.round(normPos * 65535.0f);
-                MeansLow[i] = new Rgba32 { R = (byte)(qPos.x & 0xFFu), G = (byte)(qPos.y & 0xFFu), B = (byte)(qPos.z & 0xFFu), A = 255 };
-                MeansHigh[i] = new Rgba32 { R = (byte)((qPos.x >> 8) & 0xFFu), G = (byte)((qPos.y >> 8) & 0xFFu), B = (byte)((qPos.z >> 8) & 0xFFu), A = 255 };
-
-                // 3. Scales (Direct 1:1 mapping with linear log-scale codebook)
-                byte sx = (byte)(word.w & 0xFFu);
-                byte sy = (byte)((word.w >> 8) & 0xFFu);
-                byte sz = (byte)((word.w >> 16) & 0xFFu);
-                Scales[i] = new Rgba32 { R = sx, G = sy, B = sz, A = 255 };
-
-                // 4. Quaternions: Decode WXYZ -> Undo Z-flip -> Re-encode SOG v2 Smallest-Three
-                float qR = ((word.z >> 16) & 0xFFu) / 255.0f;
-                float qG = ((word.z >> 24) & 0xFFu) / 255.0f;
-                float qB = ((word.w >> 24) & 0x3Fu) / 63.0f;
-                uint mode = (word.w >> 30) & 0x03u;
-
-                const float invSqrt2 = 0.70710678118f;
-                float qa = (qR * 2.0f - 1.0f) * invSqrt2;
-                float qb = (qG * 2.0f - 1.0f) * invSqrt2;
-                float qc = (qB * 2.0f - 1.0f) * invSqrt2;
-                float qd = math.sqrt(math.max(0.0f, 1.0f - (qa * qa + qb * qb + qc * qc)));
-
-                float qw, qx, qy, qz;
-                if (mode == 0u) { qw = qd; qx = qa; qy = qb; qz = qc; }
-                else if (mode == 1u) { qw = qa; qx = qd; qy = qb; qz = qc; }
-                else if (mode == 2u) { qw = qa; qx = qb; qy = qd; qz = qc; }
-                else { qw = qa; qx = qb; qy = qc; qz = qd; }
-
-                // Undo Unity Z-mirror conjugation (-qx, -qy, qz -> native qx, qy, qz)
-                qx = -qx;
-                qy = -qy;
-
-                // Find largest absolute component in native SOG (w, x, y, z) order
-                float4 nativeQ = new float4(qw, qx, qy, qz);
-                float4 absQ = math.abs(nativeQ);
-
-                uint outMode = 0u;
-                float maxVal = absQ.x;
-                if (absQ.y > maxVal) { maxVal = absQ.y; outMode = 1u; }
-                if (absQ.z > maxVal) { maxVal = absQ.z; outMode = 2u; }
-                if (absQ.w > maxVal) { maxVal = absQ.w; outMode = 3u; }
-
-                // Ensure omitted largest component is positive (q == -q)
-                float signFlip = (nativeQ[(int)outMode] < 0.0f) ? -1.0f : 1.0f;
-                nativeQ *= signFlip;
-
-                float c0, c1, c2;
-                if (outMode == 0u) { c0 = nativeQ.y; c1 = nativeQ.z; c2 = nativeQ.w; }
-                else if (outMode == 1u) { c0 = nativeQ.x; c1 = nativeQ.z; c2 = nativeQ.w; }
-                else if (outMode == 2u) { c0 = nativeQ.x; c1 = nativeQ.y; c2 = nativeQ.w; }
-                else { c0 = nativeQ.x; c1 = nativeQ.y; c2 = nativeQ.z; }
-
-                const float sqrt2 = 1.41421356237f;
-                byte outR = (byte)math.clamp(math.round((c0 * sqrt2 * 0.5f + 0.5f) * 255.0f), 0.0f, 255.0f);
-                byte outG = (byte)math.clamp(math.round((c1 * sqrt2 * 0.5f + 0.5f) * 255.0f), 0.0f, 255.0f);
-                byte outB = (byte)math.clamp(math.round((c2 * sqrt2 * 0.5f + 0.5f) * 255.0f), 0.0f, 255.0f);
-                byte outA = (byte)(252u + outMode);
-
-                Quats[i] = new Rgba32 { R = outR, G = outG, B = outB, A = outA };
-            }
-        }
-
         private int processGaussianSplats(GsplatRenderer splatRenderer, ref SceneManager.SceneDataHandler.SceneData sceneData)
         {
+#if UNITY_EDITOR
+            if (splatRenderer.EditorSplatAsset != null)
+            {
+                GsplatEditorAsset ed = splatRenderer.EditorSplatAsset;
+                SceneManager.GaussianSpaltPackage edPack = new SceneManager.GaussianSpaltPackage
+                {
+                    version = 101,
+                    count = ed.count,
+                    shBands = ed.shBands,
+                    shCentroidCount = ed.shCentroidCount,
+                    boundsCenter = ed.boundsCenter,
+                    boundsExtents = ed.boundsExtents,
+                    compressedSplats = ed.compressedSplats,
+                    compressedSHLabels = ed.compressedSHLabels,
+                    compressedCentroids = ed.compressedCentroids
+                };
+                sceneData.gaussianSpaltList.Add(edPack);
+                return sceneData.gaussianSpaltList.Count - 1;
+            }
+#endif
             if (splatRenderer == null || splatRenderer.GpuResource == null || splatRenderer.GpuResource.SplatCount == 0)
                 return -1;
 

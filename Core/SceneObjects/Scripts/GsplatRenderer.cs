@@ -5,7 +5,7 @@ using Unity.Collections;
 using Unity.Mathematics;
 using UnityEngine;
 
-
+[ExecuteAlways]
 public class GsplatRenderer : MonoBehaviour
 {
     internal static class SortResource
@@ -85,7 +85,6 @@ public class GsplatRenderer : MonoBehaviour
         }
     }
 
-
     public class RenderResource : IDisposable
     {
         public uint SplatCount { get; private set; }
@@ -161,7 +160,6 @@ public class GsplatRenderer : MonoBehaviour
             ProjectedSplatBuffer = null;
         }
     }
-
 
     private class GsplatSettings
     {
@@ -338,6 +336,12 @@ public class GsplatRenderer : MonoBehaviour
     [Range(0f, 1f)] public float ShadowStrength = 0.75f;
     [Range(0.005f, 0.6f)] public float ShadowBias = 0.3f; // Bias in Metern (unabhängig von ShadowRange!)
     public float ShadowRange = 50f;
+
+#if UNITY_EDITOR
+    [Header("Editor Authoring Asset (Stripped in Builds)")]
+    public GsplatEditorAsset EditorSplatAsset;
+    private bool m_ownsEditorResource = false;
+#endif
 
     public void Initialize(RenderResource allocatedResource, int shBands)
     {
@@ -841,6 +845,18 @@ public class GsplatRenderer : MonoBehaviour
             m_core.parameterObjectAdded += OnParameterObjectAdded;
             m_core.parameterObjectRemoved += OnParameterObjectRemoved;
         }
+
+#if UNITY_EDITOR
+        if (m_gpuResource == null && EditorSplatAsset != null)
+        {
+            RenderResource res = EditorSplatAsset.CreateRenderResource();
+            if (res != null)
+            {
+                m_ownsEditorResource = true;
+                Initialize(res, EditorSplatAsset.shBands);
+            }
+        }
+#endif
     }
 
 
@@ -854,6 +870,15 @@ public class GsplatRenderer : MonoBehaviour
             m_core.parameterObjectAdded -= OnParameterObjectAdded;
             m_core.parameterObjectRemoved -= OnParameterObjectRemoved;
         }
+
+#if UNITY_EDITOR
+        if (m_ownsEditorResource && m_gpuResource != null)
+        {
+            m_gpuResource.Dispose();
+            m_gpuResource = null;
+            m_ownsEditorResource = false;
+        }
+#endif
     }
 
     private void OnDestroy()
