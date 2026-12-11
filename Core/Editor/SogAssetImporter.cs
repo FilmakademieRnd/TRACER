@@ -4,6 +4,9 @@ using tracer;
 using UnityEditor.AssetImporters;
 using UnityEngine;
 
+//!
+//! Custom Unity ScriptedImporter that automatically imports .sog archives as placeable GameObject prefabs with compressed editor splat data.
+//!
 [ScriptedImporter(1, "sog")]
 public class SogAssetImporter : ScriptedImporter
 {
@@ -11,6 +14,11 @@ public class SogAssetImporter : ScriptedImporter
     public int MaxShDegree = 3;
     public SogCoordinateMode CoordinateSystem = SogCoordinateMode.AutoDetect;
 
+    //!
+    //! Imports a .sog file into the Unity AssetDatabase, creating a GsplatEditorAsset data sub-asset and a main GameObject prefab with GsplatRenderer.
+    //!
+    //! @param ctx The Unity asset import context for registering generated objects.
+    //!
     public override void OnImportAsset(AssetImportContext ctx)
     {
         SogConvertedData data = SogConverterCore.ConvertSogFile(ctx.assetPath, MaxShDegree, CoordinateSystem);

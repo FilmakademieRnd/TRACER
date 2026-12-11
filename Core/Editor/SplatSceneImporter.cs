@@ -1,12 +1,14 @@
 #if UNITY_EDITOR
 using System;
 using System.Buffers.Binary;
-using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using UnityEditor;
 using UnityEngine;
 
+//!
+//! Unity Editor window utility for converting compressed .sog archives directly into TRACER scene files (.header, .splats, .nodes).
+//!
 public class SplatSceneImporter : EditorWindow
 {
     private string m_sourceSogPath = "";
@@ -18,12 +20,18 @@ public class SplatSceneImporter : EditorWindow
     private SogCoordinateMode m_coordMode = SogCoordinateMode.AutoDetect;
     private Vector2 m_scrollPos;
 
+    //!
+    //! Opens the TRACER SOG-to-Scene converter window in the Unity Editor.
+    //!
     [UnityEditor.MenuItem("TRACER/Tools/Import SOG to TRACER Format")]
     public static void ShowWindow()
     {
         GetWindow<SplatSceneImporter>("Splat Importer");
     }
 
+    //!
+    //! Renders the custom EditorWindow user interface for configuring source files, transforms, and conversion options.
+    //!
     private void OnGUI()
     {
         m_scrollPos = EditorGUILayout.BeginScrollView(m_scrollPos);
@@ -70,6 +78,13 @@ public class SplatSceneImporter : EditorWindow
         EditorGUILayout.EndScrollView();
     }
 
+    //!
+    //! Draws a vertical X/Y/Z float input group for a Vector3 property in the editor window.
+    //!
+    //! @param label Display title shown above the X, Y, and Z fields.
+    //! @param value Current Vector3 value to edit.
+    //! @return Updated Vector3 value after user input.
+    //!
     private Vector3 DrawVerticalVector3(string label, Vector3 value)
     {
         EditorGUILayout.LabelField(label, EditorStyles.miniBoldLabel);
@@ -82,6 +97,9 @@ public class SplatSceneImporter : EditorWindow
         return value;
     }
 
+    //!
+    //! Converts the selected .sog archive via SogConverterCore and writes the resulting .header, .splats, and .nodes files to persistentDataPath.
+    //!
     private void ConvertSogToTracer()
     {
         if (string.IsNullOrEmpty(m_sourceSogPath) || !File.Exists(m_sourceSogPath))

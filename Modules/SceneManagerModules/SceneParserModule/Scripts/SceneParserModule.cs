@@ -741,6 +741,13 @@ namespace tracer
             return sceneData.objectList.Count - 1;
         }
 
+        //!
+        //! Serialises a GsplatRenderer component into a compressed TRACER GaussianSpaltPackage and adds it to the scene data.
+        //!
+        //! @param splatRenderer The GsplatRenderer component to be serialised.
+        //! @param sceneData A reference to the structure that will store the serialised scene data.
+        //! @return The reference ID for the gaussian splat package, or -1 if invalid.
+        //!
         private int processGaussianSplats(GsplatRenderer splatRenderer, ref SceneManager.SceneDataHandler.SceneData sceneData)
         {
 #if UNITY_EDITOR

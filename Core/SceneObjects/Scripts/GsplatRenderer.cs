@@ -8,14 +8,17 @@ using UnityEngine;
 [ExecuteAlways]
 public class GsplatRenderer : MonoBehaviour
 {
+    //!
+    //! Manages shared fallback dummy buffers and sorting scratch resources for GPU Radix Sort.
+    //!
     internal static class SortResource
     {
         public static GraphicsBuffer AltKeysBuffer { get; private set; }
         public static GraphicsBuffer AltPayloadBuffer { get; private set; }
         public static GraphicsBuffer PassHistBuffer { get; private set; }
         public static GraphicsBuffer GlobalHistBuffer { get; private set; }
-        private static GraphicsBuffer s_dummyBuffer;
 
+        private static GraphicsBuffer s_dummyBuffer;
         public static GraphicsBuffer DummyBuffer
         {
             get
@@ -43,10 +46,11 @@ public class GsplatRenderer : MonoBehaviour
 
         public static int CurrentCapacity { get; private set; }
 
-        /// <summary>
-        /// Ensures the shared scratch buffers are large enough for the requested splat count.
-        /// Reallocates only if a larger object is loaded.
-        /// </summary>
+        //!
+        //! Ensures the shared scratch buffers are large enough for the requested splat count, reallocating only if a larger object is loaded.
+        //!
+        //! @param requiredSplatCount Minimum number of splats the sorting buffers must accommodate.
+        //!
         public static void EnsureCapacity(int requiredSplatCount)
         {
             if (requiredSplatCount <= CurrentCapacity && AltKeysBuffer != null && AltKeysBuffer.IsValid())
@@ -63,9 +67,9 @@ public class GsplatRenderer : MonoBehaviour
             AltPayloadBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, requiredSplatCount, sizeof(uint));
         }
 
-        /// <summary>
-        /// Releases all shared sorting buffers (call on scene unload or application quit).
-        /// </summary>
+        //!
+        //! Releases all shared sorting and dummy GPU buffers.
+        //!
         public static void Dispose()
         {
             if (AltKeysBuffer != null && AltKeysBuffer.IsValid()) AltKeysBuffer.Dispose();
@@ -85,6 +89,9 @@ public class GsplatRenderer : MonoBehaviour
         }
     }
 
+    //!
+    //! Manages persistent GPU structured buffers for a single Gaussian Splat asset.
+    //!
     public class RenderResource : IDisposable
     {
         public uint SplatCount { get; private set; }
@@ -100,6 +107,15 @@ public class GsplatRenderer : MonoBehaviour
         public GraphicsBuffer ProjectedSplatBuffer { get; private set; } // Pre-evaluated Splat projection
 
 
+        //!
+        //! Allocates VRAM structured buffers and uploads packed splat and Spherical Harmonics data.
+        //!
+        //! @param packedSplats Native array of 16-byte packed uint4 splat structs.
+        //! @param shLabels Native array of per-splat SH cluster indices.
+        //! @param shCentroids Native array of SH cluster centroid coefficients.
+        //! @param count Total number of valid splats to upload.
+        //! @param bounds Local-space bounding box of the splat cloud.
+        //!
         public RenderResource(
             NativeArray<uint4> packedSplats,
             NativeArray<uint> shLabels,
@@ -141,6 +157,9 @@ public class GsplatRenderer : MonoBehaviour
             }
         }
 
+        //!
+        //! Releases all owned GPU structured buffers and resets references.
+        //!
         public void Dispose()
         {
             if (PositionBuffer != null && PositionBuffer.IsValid()) PositionBuffer.Dispose();
@@ -161,15 +180,19 @@ public class GsplatRenderer : MonoBehaviour
         }
     }
 
+    //!
+    //! Holds instanced batching constants and manages the shared procedural quad mesh for splat rendering.
+    //!
     private class GsplatSettings
     {
-        // High-performance constant tweaks optimized for smooth WebGL WebGPU rendering
         public const uint SplatInstanceSize = 128; // Pack 128 splats into a single instanced mesh batch
         private static Mesh s_instancedMesh;
 
-        /// <summary>
-        /// Retrieves or lazily creates the synchronized, high-performance batch mesh for instanced blitting.
-        /// </summary>
+        //!
+        //! Retrieves or lazily creates the shared procedural batch mesh containing 128 instanced splat quads.
+        //!
+        //! @return Reusable Mesh instance configured for procedural instanced drawing.
+        //!
         public static Mesh GetBatchMesh()
         {
             if (s_instancedMesh != null) return s_instancedMesh;
@@ -216,23 +239,6 @@ public class GsplatRenderer : MonoBehaviour
         }
     }
 
-    private Material SplatMaterial;
-    private ComputeShader SortCompute;
-    private ComputeShader ProjectCompute;
-    private static Shader s_shadowDepthShader;
-    private static UnityEngine.Rendering.CommandBuffer s_selfShadowCmd;
-
-    // Explicit object ownership: This renderer alone owns and destroys its GPU data resource
-    private RenderResource m_gpuResource;
-    public RenderResource GpuResource => m_gpuResource;
-    public int SHBands => m_shBands;
-
-    private MaterialPropertyBlock m_propertyBlock;
-    private int m_shBands;
-    private Camera m_mainCamera;
-    private Vector3 m_lastCameraPos;
-    private Quaternion m_lastCameraRot;
-
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     private struct SceneLightData
     {
@@ -241,15 +247,15 @@ public class GsplatRenderer : MonoBehaviour
         public Vector4 dirAndSpot;
     }
 
+    private static Shader s_shadowDepthShader;
+    private static UnityEngine.Rendering.CommandBuffer s_selfShadowCmd;
+
+
     private static int s_activeInstanceCount = 0;
-    private Core m_core;
-    private Camera m_lastSortCamera;
-    private const int k_maxSceneLights = 16;
     private static GraphicsBuffer s_sceneLightsBuffer;
     private static readonly SceneLightData[] s_lightDataArray = new SceneLightData[k_maxSceneLights];
     private static int s_cachedLightCount = 0;
     private static List<Light> s_cachedLights;
-    private Color m_highlightColor = Color.clear;
 
     private static Light s_primaryShadowLight;
     private static int s_shadowLightIndex = -1;
@@ -260,7 +266,6 @@ public class GsplatRenderer : MonoBehaviour
     private static Quaternion s_lastShadowCamRot;
 
     private static readonly List<GsplatRenderer> s_activeRenderers = new List<GsplatRenderer>();
-    private bool m_isSelectable = false;
     private static UnityEngine.Rendering.CommandBuffer s_idCmd;
 
     private float m_lastSortTime;
@@ -313,6 +318,28 @@ public class GsplatRenderer : MonoBehaviour
     private static readonly int k_sceneLightsBuffer = Shader.PropertyToID("_SceneLightsBuffer");
     private static readonly int k_splatShadowMap = Shader.PropertyToID("_SplatShadowMap");
 
+    private Core m_core;
+
+    private Material SplatMaterial;
+    private ComputeShader SortCompute;
+    private ComputeShader ProjectCompute;
+
+    private RenderResource m_gpuResource;
+    public RenderResource GpuResource => m_gpuResource;
+    
+    private int m_shBands;
+    public int SHBands => m_shBands;
+    
+    private Camera m_lastSortCamera;
+    private MaterialPropertyBlock m_propertyBlock;
+    private Color m_highlightColor = Color.clear;
+    private Camera m_mainCamera;
+    private Vector3 m_lastCameraPos;
+    private Quaternion m_lastCameraRot;
+    private bool m_isSelectable = false;
+    private const int k_maxSceneLights = 16;
+
+
     [Header("GSplat settings")]
     public float m_Brightness = 1.0f;
     public float m_ScaleFactor = 1.0f;
@@ -343,6 +370,160 @@ public class GsplatRenderer : MonoBehaviour
     private bool m_ownsEditorResource = false;
 #endif
 
+    //!
+    //! Registers this renderer instance, binds global camera and core events, and loads editor preview assets if present.
+    //!
+    private void OnEnable()
+    {
+        s_activeInstanceCount++;
+        if (!s_activeRenderers.Contains(this))
+            s_activeRenderers.Add(this);
+
+        Camera.onPreCull += OnCameraPreCull; // for Unity Editor Viewport
+
+        if (s_cachedLights == null)
+            s_cachedLights = new List<Light>(FindObjectsByType<Light>(FindObjectsSortMode.None));
+
+        if (m_core == null)
+            m_core = FindFirstObjectByType<Core>();
+
+        if (m_core != null)
+        {
+            m_core.parameterObjectAdded += OnParameterObjectAdded;
+            m_core.parameterObjectRemoved += OnParameterObjectRemoved;
+        }
+
+#if UNITY_EDITOR
+        if (m_gpuResource == null && EditorSplatAsset != null)
+        {
+            RenderResource res = EditorSplatAsset.CreateRenderResource();
+            if (res != null)
+            {
+                m_ownsEditorResource = true;
+                Initialize(res, EditorSplatAsset.shBands);
+            }
+        }
+#endif
+    }
+
+    //!
+    //! Unregisters this renderer instance, detaches event listeners, and releases editor-owned GPU resources.
+    //!
+    private void OnDisable()
+    {
+        s_activeRenderers.Remove(this);
+        Camera.onPreCull -= OnCameraPreCull;
+
+        if (m_core != null)
+        {
+            m_core.parameterObjectAdded -= OnParameterObjectAdded;
+            m_core.parameterObjectRemoved -= OnParameterObjectRemoved;
+        }
+
+#if UNITY_EDITOR
+        if (m_ownsEditorResource && m_gpuResource != null)
+        {
+            m_gpuResource.Dispose();
+            m_gpuResource = null;
+            m_ownsEditorResource = false;
+        }
+#endif
+    }
+
+    //!
+    //! Disposes owned GPU buffers and cleans up shared static rendering resources when the last active renderer is destroyed.
+    //!
+    private void OnDestroy()
+    {
+        if (m_gpuResource != null)
+        {
+            m_gpuResource.Dispose();
+            m_gpuResource = null;
+        }
+
+        s_activeInstanceCount = Mathf.Max(0, s_activeInstanceCount - 1);
+        if (s_activeInstanceCount == 0)
+        {
+            if (s_sceneLightsBuffer != null && s_sceneLightsBuffer.IsValid())
+            {
+                s_sceneLightsBuffer.Dispose();
+                s_sceneLightsBuffer = null;
+            }
+
+            if (s_shadowRT != null)
+            {
+                s_shadowRT.Release();
+                Destroy(s_shadowRT);
+                s_shadowRT = null;
+            }
+
+            if (s_shadowCam != null)
+            {
+                Destroy(s_shadowCam.gameObject);
+                s_shadowCam = null;
+            }
+
+            if (s_selfShadowCmd != null)
+            {
+                s_selfShadowCmd.Release();
+                s_selfShadowCmd = null;
+            }
+
+            if (s_idCmd != null)
+            {
+                s_idCmd.Release();
+                s_idCmd = null;
+            }
+
+            s_cachedLights = null;
+            s_primaryShadowLight = null;
+            s_lastShadowFrame = -1;
+        }
+    }
+
+#if UNITY_EDITOR
+    //!
+    //! Draws an invisible selection volume in the Unity Scene View so splat objects can be clicked directly in the viewport.
+    //!
+    private void OnDrawGizmos()
+    {
+        if (m_gpuResource == null)
+            return;
+
+        Matrix4x4 prevMatrix = Gizmos.matrix;
+        Gizmos.matrix = transform.localToWorldMatrix;
+
+        // Almost invisible solid cube makes the entire bounding volume clickable in the Scene View
+        Gizmos.color = new Color(1f, 1f, 1f, 0.001f);
+        Gizmos.DrawCube(m_gpuResource.Bounds.center, m_gpuResource.Bounds.size);
+
+        Gizmos.matrix = prevMatrix;
+    }
+
+    //!
+    //! Draws a visible wireframe bounding box when the splat object is selected in the Unity Editor.
+    //!
+    private void OnDrawGizmosSelected()
+    {
+        if (m_gpuResource == null)
+            return;
+
+        Matrix4x4 prevMatrix = Gizmos.matrix;
+        Gizmos.matrix = transform.localToWorldMatrix;
+
+        Gizmos.color = new Color(0.2f, 0.8f, 1f, 0.6f);
+        Gizmos.DrawWireCube(m_gpuResource.Bounds.center, m_gpuResource.Bounds.size);
+
+        Gizmos.matrix = prevMatrix;
+    }
+#endif
+
+    //!
+    //! Initialises the renderer with an allocated GPU resource, configures shaders, and triggers an initial depth sort.
+    //!
+    //! @param allocatedResource Pre-allocated GPU buffer container for this splat object.
+    //! @param shBands Active Spherical Harmonics degree (0 to 4).
+    //!
     public void Initialize(RenderResource allocatedResource, int shBands)
     {
         m_gpuResource = allocatedResource ?? throw new ArgumentNullException(nameof(allocatedResource));
@@ -362,7 +543,7 @@ public class GsplatRenderer : MonoBehaviour
 #endif
         if (SortCompute == null)
             Debug.LogError("[GsplatRenderer] Critical: Sort ComputeShader could not be loaded from Resources.");
-        
+
         if (ProjectCompute == null) ProjectCompute = Resources.Load<ComputeShader>("Shader/GsplatProject");
 
 
@@ -387,127 +568,86 @@ public class GsplatRenderer : MonoBehaviour
         SetupPropertyBlock();
         DispatchSort(m_mainCamera);
     }
-    private static void OnParameterObjectAdded(object sender, ParameterObject obj)
+
+    //!
+    //! Assigns a packed 32-bit selection ID color to this splat object for GPU picking.
+    //!
+    //! @param selectableIdProperty Shader property ID for the selection color uniform.
+    //! @param packedId Encoded RGBA32 object identifier.
+    //!
+    public void AssignSelectableId(int selectableIdProperty, Color32 packedId)
     {
-        if (obj == null || s_cachedLights == null) return;
-
-        Light[] newLights = obj.GetComponentsInChildren<Light>(true);
-        for (int i = 0; i < newLights.Length; i++)
-        {
-            if (newLights[i] != null && !s_cachedLights.Contains(newLights[i]))
-                s_cachedLights.Add(newLights[i]);
-        }
-    }
-
-    private static void OnParameterObjectRemoved(object sender, ParameterObject obj)
-    {
-        if (obj == null || s_cachedLights == null) return;
-
-        Light[] removedLights = obj.GetComponentsInChildren<Light>(true);
-        for (int i = 0; i < removedLights.Length; i++)
-        {
-            if (removedLights[i] != null)
-                s_cachedLights.Remove(removedLights[i]);
-        }
-    }
-
-    private void SetupPropertyBlock()
-    {
-        if (m_gpuResource == null) return;
         if (m_propertyBlock == null) m_propertyBlock = new MaterialPropertyBlock();
-
-        m_propertyBlock.SetInt(k_splatCount, (int)m_gpuResource.SplatCount);
-
-        // Pass 1 reads _ProjectedSplatBuffer; Pass 2 & 3 (shadows) read _PositionBuffer
-        m_propertyBlock.SetBuffer(k_projectBuffer, m_gpuResource.ProjectedSplatBuffer);
-        m_propertyBlock.SetBuffer(k_posBuffer, m_gpuResource.PositionBuffer);
+        m_propertyBlock.SetColor(selectableIdProperty, packedId);
+        m_isSelectable = true;
     }
 
-    private void DispatchSort(Camera cam)
+    //!
+    //! Renders all selectable splat objects into an off-screen ObjectID RenderTexture using a CommandBuffer.
+    //!
+    //! @param cam Active camera used for view and projection matrices.
+    //! @param targetRT Destination RenderTexture storing packed object IDs.
+    //! @param layerMask Layer filter determining which objects are included in the ID pass.
+    //!
+    public static void RenderSelectableIds(Camera cam, RenderTexture targetRT, LayerMask layerMask)
     {
-        if (m_gpuResource == null || SortCompute == null || cam == null) return;
+        if (cam == null || targetRT == null || s_activeRenderers.Count == 0) return;
 
-        int count = (int)m_gpuResource.SplatCount;
+        if (s_idCmd == null)
+            s_idCmd = new UnityEngine.Rendering.CommandBuffer { name = "GsplatSelectableIds" };
 
-        // Ensure shared scratch buffers exist and are large enough for this object
-        SortResource.EnsureCapacity(count);
+        s_idCmd.Clear();
+        s_idCmd.SetRenderTarget(targetRT);
 
-        GraphicsBuffer srcKeys    = m_gpuResource.DistanceBuffer;
-        GraphicsBuffer dstKeys    = SortResource.AltKeysBuffer;
-        GraphicsBuffer srcPayload = m_gpuResource.OrderBuffer;
-        GraphicsBuffer dstPayload = SortResource.AltPayloadBuffer;
-        GraphicsBuffer globalHist = SortResource.GlobalHistBuffer;
-        GraphicsBuffer passHist   = SortResource.PassHistBuffer;
+        Mesh batchMesh = GsplatSettings.GetBatchMesh();
+        bool hasAny = false;
 
-        if (dstKeys == null || dstPayload == null || globalHist == null || passHist == null) return;
-
-        int kernelCalcDepth = SortCompute.FindKernel("CalcDepth");
-        int kernelInitSort  = SortCompute.FindKernel("InitDeviceRadixSort");
-        int kernelUpsweep   = SortCompute.FindKernel("Upsweep");
-        int kernelScan      = SortCompute.FindKernel("Scan");
-        int kernelDownsweep = SortCompute.FindKernel("Downsweep");
-
-        int threadBlocksCount = (count + 3839) / 3840;
-        Matrix4x4 modelViewMatrix = cam.worldToCameraMatrix * transform.localToWorldMatrix;
-
-        // --- STEP 1: CALCULATE VIEW-SPACE DEPTH KEYS, SEED PAYLOAD & PRE-EVALUATE SH ---
-        SortCompute.SetInt(k_splatCount, count);
-        SortCompute.SetInt(k_shDegree, m_shBands);
-        SortCompute.SetMatrix(k_matrixMV, modelViewMatrix);
-
-        SortCompute.SetBuffer(kernelCalcDepth, k_posBuffer, m_gpuResource.PositionBuffer);
-        SortCompute.SetBuffer(kernelCalcDepth, k_sortPayload, srcPayload);
-        SortCompute.SetBuffer(kernelCalcDepth, k_sort, srcKeys);
-
-        // Metal requires ALL declared buffers in CalcDepth to be bound, even when m_shBands == 0
-        bool hasSH = m_shBands > 0 && m_gpuResource.EvaluatedColorBuffer != null;
-        GraphicsBuffer dummy = SortResource.DummyBuffer;
-        GraphicsBuffer dummyRW = SortResource.DummyRWBuffer;
-
-        SortCompute.SetBuffer(kernelCalcDepth, k_scaleBuffer, hasSH ? m_gpuResource.ScaleBuffer : dummy);
-        SortCompute.SetBuffer(kernelCalcDepth, k_shCentroidsBuffer, hasSH ? m_gpuResource.SHCentroidsBuffer : dummy);
-        SortCompute.SetBuffer(kernelCalcDepth, k_evalColorBuffer, hasSH ? m_gpuResource.EvaluatedColorBuffer : dummyRW);
-
-        SortCompute.Dispatch(kernelCalcDepth, (count + 255) / 256, 1, 1);
-
-        // --- STEP 2: RUN 4-PASS LSD RADIX SORT WITH PING-PONG ---
-        SortCompute.SetInt(k_numKeys, count);
-        SortCompute.SetInt(k_threadBlocks, threadBlocksCount);
-
-        // Clear global histogram ONCE before the 4 passes (1024 uints / 256 threads = 4 groups)
-        SortCompute.SetBuffer(kernelInitSort, k_globalHist, globalHist);
-
-        SortCompute.Dispatch(kernelInitSort, 4, 1, 1);
-
-        for (int shiftPass = 0; shiftPass < 32; shiftPass += 8)
+        for (int i = 0; i < s_activeRenderers.Count; i++)
         {
-            SortCompute.SetInt(k_radixShift, shiftPass);
+            GsplatRenderer r = s_activeRenderers[i];
+            if (r == null || !r.isActiveAndEnabled || !r.m_isSelectable || r.m_gpuResource == null || r.SplatMaterial == null)
+                continue;
 
-            // Upsweep
-            SortCompute.SetBuffer(kernelUpsweep, k_sort, srcKeys);
-            SortCompute.SetBuffer(kernelUpsweep, k_globalHist, globalHist);
-            SortCompute.SetBuffer(kernelUpsweep, k_passHist, passHist);
-            SortCompute.Dispatch(kernelUpsweep, threadBlocksCount, 1, 1);
+            if ((layerMask.value & (1 << r.gameObject.layer)) == 0)
+                continue;
 
-            // Scan (256 radix digits = 256 thread groups)
-            SortCompute.SetBuffer(kernelScan, k_passHist, passHist);
-            SortCompute.Dispatch(kernelScan, 256, 1, 1);
+            int idPass = r.SplatMaterial.FindPass("SelectableId");
+            if (idPass < 0) continue;
 
-            // Downsweep
-            SortCompute.SetBuffer(kernelDownsweep, k_sort, srcKeys);
-            SortCompute.SetBuffer(kernelDownsweep, k_sortPayload, srcPayload);
-            SortCompute.SetBuffer(kernelDownsweep, k_alt, dstKeys);
-            SortCompute.SetBuffer(kernelDownsweep, k_altPayload, dstPayload);
-            SortCompute.SetBuffer(kernelDownsweep, k_globalHist, globalHist);
-            SortCompute.SetBuffer(kernelDownsweep, k_passHist, passHist);
-            SortCompute.Dispatch(kernelDownsweep, threadBlocksCount, 1, 1);
-
-            // Swap Ping-Pong buffers (after 4 passes, sorted indices are back in OrderBuffer)
-            (srcKeys, dstKeys) = (dstKeys, srcKeys);
-            (srcPayload, dstPayload) = (dstPayload, srcPayload);
+            int instanceCount = ((int)r.m_gpuResource.SplatCount + (int)GsplatSettings.SplatInstanceSize - 1) / (int)GsplatSettings.SplatInstanceSize;
+            s_idCmd.DrawMeshInstancedProcedural(batchMesh, 0, r.SplatMaterial, idPass, instanceCount, r.m_propertyBlock);
+            hasAny = true;
         }
+
+        if (hasAny)
+            Graphics.ExecuteCommandBuffer(s_idCmd);
     }
 
+    //!
+    //! Activates a rim-weighted selection highlight tint on this splat object.
+    //!
+    //! @param color Highlight tint color in gamma space.
+    //! @param strength Highlight blend intensity clamped between 0 and 1.
+    //!
+    public void SetHighlight(Color color, float strength = 0.35f)
+    {
+        Color lin = color.linear;
+        m_highlightColor = new Color(lin.r, lin.g, lin.b, Mathf.Clamp01(strength));
+    }
+
+    //!
+    //! Clears any active selection highlight tint on this splat object.
+    //!
+    public void ClearHighlight()
+    {
+        m_highlightColor = Color.clear;
+    }
+
+    //!
+    //! Callback invoked before a camera culls the scene; triggers depth sorting, projection, and procedural drawing for this splat object.
+    //!
+    //! @param cam The camera currently preparing to render.
+    //!
     private void OnCameraPreCull(Camera cam)
     {
         if (m_gpuResource == null || SplatMaterial == null || cam == null) return;
@@ -760,58 +900,118 @@ public class GsplatRenderer : MonoBehaviour
         Graphics.RenderMeshPrimitives(rp, batchMesh, 0, instanceCount);
     }
 
-    public void AssignSelectableId(int selectableIdProperty, Color32 packedId)
+    //!
+    //! Evaluates view-space splat depths and Spherical Harmonics on the GPU, then executes a 4-pass LSD Radix Sort.
+    //!
+    //! @param cam Camera whose view matrix defines the back-to-front sorting order.
+    //!
+    private void DispatchSort(Camera cam)
     {
-        if (m_propertyBlock == null) m_propertyBlock = new MaterialPropertyBlock();
-        m_propertyBlock.SetColor(selectableIdProperty, packedId);
-        m_isSelectable = true;
-    }
+        if (m_gpuResource == null || SortCompute == null || cam == null) return;
 
-    public static void RenderSelectableIds(Camera cam, RenderTexture targetRT, LayerMask layerMask)
-    {
-        if (cam == null || targetRT == null || s_activeRenderers.Count == 0) return;
+        int count = (int)m_gpuResource.SplatCount;
 
-        if (s_idCmd == null)
-            s_idCmd = new UnityEngine.Rendering.CommandBuffer { name = "GsplatSelectableIds" };
+        // Ensure shared scratch buffers exist and are large enough for this object
+        SortResource.EnsureCapacity(count);
 
-        s_idCmd.Clear();
-        s_idCmd.SetRenderTarget(targetRT);
+        GraphicsBuffer srcKeys    = m_gpuResource.DistanceBuffer;
+        GraphicsBuffer dstKeys    = SortResource.AltKeysBuffer;
+        GraphicsBuffer srcPayload = m_gpuResource.OrderBuffer;
+        GraphicsBuffer dstPayload = SortResource.AltPayloadBuffer;
+        GraphicsBuffer globalHist = SortResource.GlobalHistBuffer;
+        GraphicsBuffer passHist   = SortResource.PassHistBuffer;
 
-        Mesh batchMesh = GsplatSettings.GetBatchMesh();
-        bool hasAny = false;
+        if (dstKeys == null || dstPayload == null || globalHist == null || passHist == null) return;
 
-        for (int i = 0; i < s_activeRenderers.Count; i++)
+        int kernelCalcDepth = SortCompute.FindKernel("CalcDepth");
+        int kernelInitSort  = SortCompute.FindKernel("InitDeviceRadixSort");
+        int kernelUpsweep   = SortCompute.FindKernel("Upsweep");
+        int kernelScan      = SortCompute.FindKernel("Scan");
+        int kernelDownsweep = SortCompute.FindKernel("Downsweep");
+
+        int threadBlocksCount = (count + 3839) / 3840;
+        Matrix4x4 modelViewMatrix = cam.worldToCameraMatrix * transform.localToWorldMatrix;
+
+        // --- STEP 1: CALCULATE VIEW-SPACE DEPTH KEYS, SEED PAYLOAD & PRE-EVALUATE SH ---
+        SortCompute.SetInt(k_splatCount, count);
+        SortCompute.SetInt(k_shDegree, m_shBands);
+        SortCompute.SetMatrix(k_matrixMV, modelViewMatrix);
+
+        SortCompute.SetBuffer(kernelCalcDepth, k_posBuffer, m_gpuResource.PositionBuffer);
+        SortCompute.SetBuffer(kernelCalcDepth, k_sortPayload, srcPayload);
+        SortCompute.SetBuffer(kernelCalcDepth, k_sort, srcKeys);
+
+        // Metal requires ALL declared buffers in CalcDepth to be bound, even when m_shBands == 0
+        bool hasSH = m_shBands > 0 && m_gpuResource.EvaluatedColorBuffer != null;
+        GraphicsBuffer dummy = SortResource.DummyBuffer;
+        GraphicsBuffer dummyRW = SortResource.DummyRWBuffer;
+
+        SortCompute.SetBuffer(kernelCalcDepth, k_scaleBuffer, hasSH ? m_gpuResource.ScaleBuffer : dummy);
+        SortCompute.SetBuffer(kernelCalcDepth, k_shCentroidsBuffer, hasSH ? m_gpuResource.SHCentroidsBuffer : dummy);
+        SortCompute.SetBuffer(kernelCalcDepth, k_evalColorBuffer, hasSH ? m_gpuResource.EvaluatedColorBuffer : dummyRW);
+
+        SortCompute.Dispatch(kernelCalcDepth, (count + 255) / 256, 1, 1);
+
+        // --- STEP 2: RUN 4-PASS LSD RADIX SORT WITH PING-PONG ---
+        SortCompute.SetInt(k_numKeys, count);
+        SortCompute.SetInt(k_threadBlocks, threadBlocksCount);
+
+        // Clear global histogram ONCE before the 4 passes (1024 uints / 256 threads = 4 groups)
+        SortCompute.SetBuffer(kernelInitSort, k_globalHist, globalHist);
+
+        SortCompute.Dispatch(kernelInitSort, 4, 1, 1);
+
+        for (int shiftPass = 0; shiftPass < 32; shiftPass += 8)
         {
-            GsplatRenderer r = s_activeRenderers[i];
-            if (r == null || !r.isActiveAndEnabled || !r.m_isSelectable || r.m_gpuResource == null || r.SplatMaterial == null)
-                continue;
+            SortCompute.SetInt(k_radixShift, shiftPass);
 
-            if ((layerMask.value & (1 << r.gameObject.layer)) == 0)
-                continue;
+            // Upsweep
+            SortCompute.SetBuffer(kernelUpsweep, k_sort, srcKeys);
+            SortCompute.SetBuffer(kernelUpsweep, k_globalHist, globalHist);
+            SortCompute.SetBuffer(kernelUpsweep, k_passHist, passHist);
+            SortCompute.Dispatch(kernelUpsweep, threadBlocksCount, 1, 1);
 
-            int idPass = r.SplatMaterial.FindPass("SelectableId");
-            if (idPass < 0) continue;
+            // Scan (256 radix digits = 256 thread groups)
+            SortCompute.SetBuffer(kernelScan, k_passHist, passHist);
+            SortCompute.Dispatch(kernelScan, 256, 1, 1);
 
-            int instanceCount = ((int)r.m_gpuResource.SplatCount + (int)GsplatSettings.SplatInstanceSize - 1) / (int)GsplatSettings.SplatInstanceSize;
-            s_idCmd.DrawMeshInstancedProcedural(batchMesh, 0, r.SplatMaterial, idPass, instanceCount, r.m_propertyBlock);
-            hasAny = true;
+            // Downsweep
+            SortCompute.SetBuffer(kernelDownsweep, k_sort, srcKeys);
+            SortCompute.SetBuffer(kernelDownsweep, k_sortPayload, srcPayload);
+            SortCompute.SetBuffer(kernelDownsweep, k_alt, dstKeys);
+            SortCompute.SetBuffer(kernelDownsweep, k_altPayload, dstPayload);
+            SortCompute.SetBuffer(kernelDownsweep, k_globalHist, globalHist);
+            SortCompute.SetBuffer(kernelDownsweep, k_passHist, passHist);
+            SortCompute.Dispatch(kernelDownsweep, threadBlocksCount, 1, 1);
+
+            // Swap Ping-Pong buffers (after 4 passes, sorted indices are back in OrderBuffer)
+            (srcKeys, dstKeys) = (dstKeys, srcKeys);
+            (srcPayload, dstPayload) = (dstPayload, srcPayload);
         }
-
-        if (hasAny)
-            Graphics.ExecuteCommandBuffer(s_idCmd);
     }
 
-    public void SetHighlight(Color color, float strength = 0.35f)
+    //!
+    //! Binds persistent GPU buffers to the renderer's MaterialPropertyBlock.
+    //!
+    private void SetupPropertyBlock()
     {
-        Color lin = color.linear;
-        m_highlightColor = new Color(lin.r, lin.g, lin.b, Mathf.Clamp01(strength));
+        if (m_gpuResource == null) return;
+        if (m_propertyBlock == null) m_propertyBlock = new MaterialPropertyBlock();
+
+        m_propertyBlock.SetInt(k_splatCount, (int)m_gpuResource.SplatCount);
+
+        // Pass 1 reads _ProjectedSplatBuffer; Pass 2 & 3 (shadows) read _PositionBuffer
+        m_propertyBlock.SetBuffer(k_projectBuffer, m_gpuResource.ProjectedSplatBuffer);
+        m_propertyBlock.SetBuffer(k_posBuffer, m_gpuResource.PositionBuffer);
     }
 
-    public void ClearHighlight()
-    {
-        m_highlightColor = Color.clear;
-    }
-
+    //!
+    //! Transforms a local-space bounding box into an axis-aligned world-space bounding box.
+    //!
+    //! @param localBounds Object-space bounding box.
+    //! @param trans Transform defining world position, rotation, and scale.
+    //! @return Enclosing axis-aligned bounding box in world space.
+    //!
     private Bounds CalcWorldBounds(Bounds localBounds, Transform trans)
     {
         Vector3 center = trans.TransformPoint(localBounds.center);
@@ -826,106 +1026,39 @@ public class GsplatRenderer : MonoBehaviour
         ) * 2f);
     }
 
-    private void OnEnable()
+    //!
+    //! Updates the cached scene light list whenever a new ParameterObject containing Light components is added at runtime.
+    //!
+    //! @param sender Event source.
+    //! @param obj Newly added ParameterObject instance.
+    //!
+    private static void OnParameterObjectAdded(object sender, ParameterObject obj)
     {
-        s_activeInstanceCount++;
-        if (!s_activeRenderers.Contains(this))
-            s_activeRenderers.Add(this);
+        if (obj == null || s_cachedLights == null) return;
 
-        Camera.onPreCull += OnCameraPreCull; // for Unity Editor Viewport
-
-        if (s_cachedLights == null)
-            s_cachedLights = new List<Light>(FindObjectsByType<Light>(FindObjectsSortMode.None));
-
-        if (m_core == null)
-            m_core = FindFirstObjectByType<Core>();
-
-        if (m_core != null)
+        Light[] newLights = obj.GetComponentsInChildren<Light>(true);
+        for (int i = 0; i < newLights.Length; i++)
         {
-            m_core.parameterObjectAdded += OnParameterObjectAdded;
-            m_core.parameterObjectRemoved += OnParameterObjectRemoved;
+            if (newLights[i] != null && !s_cachedLights.Contains(newLights[i]))
+                s_cachedLights.Add(newLights[i]);
         }
-
-#if UNITY_EDITOR
-        if (m_gpuResource == null && EditorSplatAsset != null)
-        {
-            RenderResource res = EditorSplatAsset.CreateRenderResource();
-            if (res != null)
-            {
-                m_ownsEditorResource = true;
-                Initialize(res, EditorSplatAsset.shBands);
-            }
-        }
-#endif
     }
 
-
-    private void OnDisable()
+    //!
+    //! Removes Light components belonging to a deleted ParameterObject from the cached scene light list.
+    //!
+    //! @param sender Event source.
+    //! @param obj Removed ParameterObject instance.
+    //!
+    private static void OnParameterObjectRemoved(object sender, ParameterObject obj)
     {
-        s_activeRenderers.Remove(this);
-        Camera.onPreCull -= OnCameraPreCull;
+        if (obj == null || s_cachedLights == null) return;
 
-        if (m_core != null)
+        Light[] removedLights = obj.GetComponentsInChildren<Light>(true);
+        for (int i = 0; i < removedLights.Length; i++)
         {
-            m_core.parameterObjectAdded -= OnParameterObjectAdded;
-            m_core.parameterObjectRemoved -= OnParameterObjectRemoved;
-        }
-
-#if UNITY_EDITOR
-        if (m_ownsEditorResource && m_gpuResource != null)
-        {
-            m_gpuResource.Dispose();
-            m_gpuResource = null;
-            m_ownsEditorResource = false;
-        }
-#endif
-    }
-
-    private void OnDestroy()
-    {
-        if (m_gpuResource != null)
-        {
-            m_gpuResource.Dispose();
-            m_gpuResource = null;
-        }
-
-        s_activeInstanceCount = Mathf.Max(0, s_activeInstanceCount - 1);
-        if (s_activeInstanceCount == 0)
-        {
-            if (s_sceneLightsBuffer != null && s_sceneLightsBuffer.IsValid())
-            {
-                s_sceneLightsBuffer.Dispose();
-                s_sceneLightsBuffer = null;
-            }
-
-            if (s_shadowRT != null)
-            {
-                s_shadowRT.Release();
-                Destroy(s_shadowRT);
-                s_shadowRT = null;
-            }
-
-            if (s_shadowCam != null)
-            {
-                Destroy(s_shadowCam.gameObject);
-                s_shadowCam = null;
-            }
-
-            if (s_selfShadowCmd != null)
-            {
-                s_selfShadowCmd.Release();
-                s_selfShadowCmd = null;
-            }
-
-            if (s_idCmd != null)
-            {
-                s_idCmd.Release();
-                s_idCmd = null;
-            }
-
-            s_cachedLights = null;
-            s_primaryShadowLight = null;
-            s_lastShadowFrame = -1;
+            if (removedLights[i] != null)
+                s_cachedLights.Remove(removedLights[i]);
         }
     }
 }

@@ -283,7 +283,8 @@ namespace tracer
         }
 
         //!
-        //!
+        //! Data structure for serialising SceneNodeSplat representing Unity
+        //! game objects containing gaussian splat components.
         //!
         [System.Serializable]
         public class SceneNodeSplat : SceneNode
@@ -501,7 +502,8 @@ namespace tracer
         };
 
         //!
-        //! GS
+        //! TRACER structure used to hold Gaussian Splat Data.
+        //! This sructure is used for saving to disk or sending via network.
         //!
         public class GaussianSpaltPackage
         {

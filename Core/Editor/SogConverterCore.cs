@@ -31,6 +31,9 @@ public struct SogConvertedData
     public byte[] compressedCentroids;
 }
 
+//!
+//! Static editor utility for decoding SOG v2/v3 archives and packing them into LZ4-compressed GPU payloads.
+//!
 public static unsafe class SogConverterCore
 {
     private const string WEBP_DLL = "webp";
@@ -62,6 +65,14 @@ public static unsafe class SogConverterCore
         public string[] comments;
     }
 
+    //!
+    //! Unpacks a .sog archive, converts coordinates and HDR colors, and returns compressed GPU-ready buffers.
+    //!
+    //! @param sogPath File system path to the source .sog archive.
+    //! @param maxShDegree Maximum Spherical Harmonics degree to extract (0 to 3).
+    //! @param coordMode Source coordinate system convention used for axis alignment.
+    //! @return Struct containing compressed splat buffers and bounding box metadata.
+    //!
     public static SogConvertedData ConvertSogFile(string sogPath, int maxShDegree, SogCoordinateMode coordMode)
     {
         SogJsonMetadata meta = null;
@@ -282,6 +293,14 @@ public static unsafe class SogConverterCore
         };
     }
 
+    //!
+    //! Decodes a compressed WebP byte buffer directly into an unmanaged NativeArray of RGBA32 pixels.
+    //!
+    //! @param packedBytes Raw compressed WebP image bytes.
+    //! @param width Reference receiving the decoded image width in pixels.
+    //! @param height Reference receiving the decoded image height in pixels.
+    //! @return Unmanaged NativeArray containing decoded RGBA32 pixel data.
+    //!
     private static NativeArray<Rgba32> DecompressWebPToNativeArray(byte[] packedBytes, ref int width, ref int height)
     {
         if (packedBytes == null || packedBytes.Length == 0)
@@ -310,6 +329,9 @@ public static unsafe class SogConverterCore
         }
     }
 
+    //!
+    //! Burst-compiled parallel job that reconstructs splat positions, scales, rotations, and base colors into 16-byte uint4 GPU structs.
+    //!
     [BurstCompile(FloatPrecision.Standard, FloatMode.Fast)]
     private struct PackSplatsJob : IJobParallelFor
     {
@@ -461,6 +483,12 @@ public static unsafe class SogConverterCore
         }
     }
 
+    //!
+    //! Reads all uncompressed bytes from a ZipArchiveEntry into a managed byte array.
+    //!
+    //! @param entry The ZIP archive entry to extract.
+    //! @return Byte array containing the entry's raw contents.
+    //!
     private static byte[] ReadEntryBytes(ZipArchiveEntry entry)
     {
         using (MemoryStream ms = new MemoryStream())

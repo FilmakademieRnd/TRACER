@@ -7,10 +7,9 @@ using UnityEngine;
 
 namespace tracer
 {
-    /// <summary>
-    /// Editor-only container holding LZ4-compressed GPU splat payloads for scene authoring.
-    /// Stripped completely from runtime builds.
-    /// </summary>
+    //!
+    //! Editor-only ScriptableObject holding LZ4-compressed splat payloads for scene authoring.
+    //!
     public class GsplatEditorAsset : ScriptableObject
     {
         public int count;
@@ -27,6 +26,11 @@ namespace tracer
         private static readonly float[] ShOpenCvSigns = { -1f, 1f, -1f, 1f, -1f, 1f, -1f, 1f, -1f, 1f, -1f, 1f, -1f, 1f, -1f };
         private static readonly float[] ShRubSigns = { 1f, -1f, 1f, 1f, -1f, 1f, -1f, 1f, 1f, -1f, 1f, -1f, 1f, -1f, 1f };
 
+        //!
+        //! Decompresses the stored splat payloads and allocates a GPU RenderResource for editor viewport rendering.
+        //!
+        //! @return Newly allocated RenderResource instance, or null if asset data is empty.
+        //!
         public GsplatRenderer.RenderResource CreateRenderResource()
         {
             if (count <= 0 || compressedSplats == null || compressedSplats.Length == 0)

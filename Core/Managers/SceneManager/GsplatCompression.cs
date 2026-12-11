@@ -8,11 +8,18 @@ using Unity.Mathematics;
 
 namespace tracer
 {
-    /// <summary>
-    /// Zero-dependency, WebGPU/WASM-safe byte-transpose + LZ4 compressor for GPU splat buffers.
-    /// </summary>
+    //!
+    //! Static helper class providing byte-transposed LZ4 compression and decompression for GPU-ready splat buffers.
+    //!
     public static unsafe class GsplatCompression
     {
+        //!
+        //! Transposes 16-byte packed splat structs into SoA byte planes and compresses them using LZ4.
+        //!
+        //! @param rawSplatBytes Uncompressed interleaved uint4 splat byte span.
+        //! @param splatCount Number of splats in the buffer.
+        //! @return LZ4-compressed byte array.
+        //!
         public static byte[] CompressSplats(ReadOnlySpan<byte> rawUInt4Bytes, int splatCount)
         {
             if (splatCount <= 0 || rawUInt4Bytes.Length < splatCount * 16)
@@ -37,6 +44,13 @@ namespace tracer
             return CompressLZ4(transposed);
         }
 
+        //!
+        //! Decompresses LZ4 splat planes and re-interleaves them directly into a native uint4 array.
+        //!
+        //! @param compressedBytes LZ4-compressed splat byte stream.
+        //! @param destinationSplats Target NativeArray receiving unpacked uint4 splats.
+        //! @param splatCount Expected number of splats.
+        //!
         public static void DecompressSplatsToNative(ReadOnlySpan<byte> compressedBytes, NativeArray<uint4> targetSplats, int splatCount)
         {
             if (splatCount <= 0 || !targetSplats.IsCreated)
@@ -59,19 +73,39 @@ namespace tracer
             }
         }
 
+        //!
+        //! Transposes 3-byte RGB index tuples into separate R, G, and B planes and compresses them using LZ4.
+        //!
+        //! @param rgbBytes Uncompressed interleaved RGB byte span.
+        //! @param pixelCount Number of RGB tuples.
+        //! @return LZ4-compressed byte array.
+        //!
         public static byte[] CompressBytes(ReadOnlySpan<byte> rawBytes)
         {
             if (rawBytes.Length == 0) return Array.Empty<byte>();
             return CompressLZ4(rawBytes);
         }
 
+        //!
+        //! Decompresses LZ4 RGB planes and re-interleaves them into a destination RGB byte span.
+        //!
+        //! @param compressedBytes LZ4-compressed RGB byte stream.
+        //! @param destinationRgb Target span receiving interleaved RGB bytes.
+        //! @param pixelCount Expected number of RGB tuples.
+        //!
         public static void DecompressBytes(ReadOnlySpan<byte> compressedBytes, Span<byte> destination)
         {
             if (destination.Length == 0) return;
             DecompressLZ4(compressedBytes, destination);
         }
 
-        // --- Self-contained, cross-platform LZ4 block compressor & decompressor ---
+
+        //!
+        //! Encodes an uncompressed byte span into a self-contained LZ4 block stream with a 4-byte length header.
+        //!
+        //! @param src Uncompressed input byte span.
+        //! @return LZ4-compressed byte array prefixed with the original uncompressed length.
+        //!
         private static byte[] CompressLZ4(ReadOnlySpan<byte> src)
         {
             int srcLen = src.Length;
@@ -180,6 +214,12 @@ namespace tracer
             }
         }
 
+        //!
+        //! Decodes a length-prefixed LZ4 block stream into a pre-allocated destination byte span.
+        //!
+        //! @param src LZ4-compressed input byte span prefixed with the 4-byte uncompressed length.
+        //! @param dst Pre-allocated destination span receiving the decompressed bytes.
+        //!
         private static void DecompressLZ4(ReadOnlySpan<byte> src, Span<byte> dst)
         {
             fixed (byte* srcBase = src)
@@ -226,6 +266,13 @@ namespace tracer
             }
         }
 
+        //!
+        //! Transposes 3-byte RGB index tuples into separate R, G, and B planes and compresses them using LZ4.
+        //!
+        //! @param rgbBytes Uncompressed interleaved RGB byte span.
+        //! @param pixelCount Number of RGB tuples.
+        //! @return LZ4-compressed byte array.
+        //!
         public static byte[] CompressRGB(ReadOnlySpan<byte> rgbBytes, int pixelCount)
         {
             if (pixelCount <= 0 || rgbBytes.Length < pixelCount * 3)
@@ -246,6 +293,13 @@ namespace tracer
             return CompressLZ4(transposed);
         }
 
+        //!
+        //! Decompresses LZ4 RGB planes and re-interleaves them into a destination RGB byte span.
+        //!
+        //! @param compressedBytes LZ4-compressed RGB byte stream.
+        //! @param destinationRgb Target span receiving interleaved RGB bytes.
+        //! @param pixelCount Expected number of RGB tuples.
+        //!
         public static void DecompressRGB(ReadOnlySpan<byte> compressedBytes, Span<byte> destinationRgb, int pixelCount)
         {
             if (pixelCount <= 0 || destinationRgb.Length < pixelCount * 3)

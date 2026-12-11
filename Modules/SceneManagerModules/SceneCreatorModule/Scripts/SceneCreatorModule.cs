@@ -603,7 +603,9 @@ namespace tracer
         }
 
         //!
+        //! Function that decompresses and instantiates the GPU resources for all Gaussian Splat packages in the scene.
         //!
+        //! @param sceneData A reference to the TRACER sceneData.
         //!
         private void createGaussianSplats(ref SceneManager.SceneDataHandler.SceneData sceneData)
         {
