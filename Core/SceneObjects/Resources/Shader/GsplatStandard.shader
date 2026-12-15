@@ -124,7 +124,12 @@
             float _ScaleFactor;
             float4x4 _MATRIX_M;
 
+            uint _UseMultiObject;
+
+
             StructuredBuffer<uint4> _PositionBuffer;
+            StructuredBuffer<uint> _SplatObjectIndexBuffer;
+            StructuredBuffer<SplatObjectInstanceData> _SplatObjectsBuffer;
 
             struct appdataShadow
             {
@@ -173,12 +178,24 @@
                 if (splatId >= _SplatCount)
                     return o;
 
-                // Direct linear read (no _OrderBuffer needed for ZWrite depth shadow pass!)
+                // Direct linear read (no _OrderBuffer needed for ZWrite depth shadow pass)
                 uint4 packedData = _PositionBuffer[splatId];
 
                 float alpha = float((packedData.x >> 24u) & 0xFFu) * (1.0 / 255.0);
                 if (alpha <= 0.35) // Exact threshold where exp(-4*A)*alpha can ever exceed 0.35
                     return o;
+
+                // Resolve per-object transform and scale factor in multi-object mode
+                float4x4 activeM = _MATRIX_M;
+                float activeScale = _ScaleFactor;
+
+                if (_UseMultiObject != 0u)
+                {
+                    uint objIdx = _SplatObjectIndexBuffer[splatId];
+                    SplatObjectInstanceData obj = _SplatObjectsBuffer[objIdx];
+                    activeM = obj.matrixM;
+                    activeScale = obj.paramsVec.x;
+                }
 
                 float3 modelCenter = float3(
                     f16tof32(packedData.y & 0xFFFFu),
@@ -186,7 +203,7 @@
                     f16tof32(packedData.z & 0xFFFFu)
                 );
 
-                float4x4 modelView = mul(UNITY_MATRIX_V, _MATRIX_M);
+                float4x4 modelView = mul(UNITY_MATRIX_V, activeM);
                 SplatCenter center;
                 if (!InitCenter(modelView, modelCenter, center))
                     return o;
@@ -209,12 +226,12 @@
                 SplatCovariance cov = CalcCovariance(quat, scale);
                 SplatCorner corner;
                 SplatSource src;
-                src.cornerUV = v.vertex.xy * _ScaleFactor;
+                src.cornerUV = v.vertex.xy * activeScale;
 
                 if (!InitCorner(src, cov, center, false, corner))
                     return o;
 
-                // Tight clip exact to the 0.35 shadow cutout threshold (shrinks shadow quad size!)
+                // Tight clip exact to the 0.35 shadow cutout threshold (shrinks shadow quad size)
                 float maxRadiusSq = 0.25 * (log(alpha) + 1.04982212); // exact solution to exp(-4*A)*alpha = 0.35
                 float tightClip = min(1.0, sqrt(max(0.0, maxRadiusSq)));
                 corner.offset *= tightClip;
@@ -229,7 +246,7 @@
 
             fixed4 fragShadow(v2fShadow i) : SV_Target
             {
-                // Exact analytical cutout without exp() in the pixel shader!
+                // Exact analytical cutout without exp() in the pixel shader
                 clip(i.maxRadiusSq - dot(i.uv, i.uv));
                 return 0;
             }
@@ -262,6 +279,11 @@
             float4x4 _MATRIX_M;
             float4x4 _ShadowViewMatrix;
             float4x4 _ShadowProjMatrix;
+
+            uint _UseMultiObject;
+
+            StructuredBuffer<uint> _SplatObjectIndexBuffer;
+            StructuredBuffer<SplatObjectInstanceData> _SplatObjectsBuffer;
 
             StructuredBuffer<uint4> _PositionBuffer;
 
@@ -314,12 +336,24 @@
                 if (splatId >= _SplatCount)
                     return o;
 
-                // Direct linear read (no _OrderBuffer needed for ZWrite depth pass!)
+                // Direct linear read (no _OrderBuffer needed for ZWrite depth pass)
                 uint4 packedData = _PositionBuffer[splatId];
 
                 float alpha = float((packedData.x >> 24u) & 0xFFu) * (1.0 / 255.0);
                 if (alpha <= 0.45) // Exact threshold where exp(-4*A)*alpha can ever exceed 0.45
                     return o;
+
+                // Resolve per-object transform and scale factor in multi-object mode
+                float4x4 activeM = _MATRIX_M;
+                float activeScale = _ScaleFactor;
+
+                if (_UseMultiObject != 0u)
+                {
+                    uint objIdx = _SplatObjectIndexBuffer[splatId];
+                    SplatObjectInstanceData obj = _SplatObjectsBuffer[objIdx];
+                    activeM = obj.matrixM;
+                    activeScale = obj.paramsVec.x;
+                }
 
                 float3 modelCenter = float3(
                     f16tof32(packedData.y & 0xFFFFu),
@@ -327,7 +361,7 @@
                     f16tof32(packedData.z & 0xFFFFu)
                 );
 
-                float4x4 modelView = mul(_ShadowViewMatrix, _MATRIX_M);
+                float4x4 modelView = mul(_ShadowViewMatrix, activeM);
                 float4 centerView = mul(modelView, float4(modelCenter, 1.0));
                 if (centerView.z > 0.0)
                     return o;
@@ -383,7 +417,7 @@
                 float maxRadiusSq = 0.25 * (log(alpha) + 0.79850770);
                 float tightClip = min(1.0, sqrt(max(0.0, maxRadiusSq)));
 
-                float2 cornerUV = v.vertex.xy * _ScaleFactor * tightClip;
+                float2 cornerUV = v.vertex.xy * activeScale * tightClip;
                 float2 offset = (cornerUV.x * (l1 * diagVec) + cornerUV.y * (l2 * float2(diagVec.y, -diagVec.x))) * c;
 
                 o.pos = centerProj + float4(offset.x, _ProjectionParams.x * offset.y, 0.0, 0.0);
@@ -419,10 +453,16 @@
             #pragma target 4.5
 
             #include "UnityCG.cginc"
+            #include "GsplatCommon.hlsl"
 
-            StructuredBuffer<uint4> _ProjectedSplatBuffer;
             uint _SplatCount;
             fixed4 _SelectableId;
+            uint _UseMultiObject;
+
+            StructuredBuffer<uint4> _ProjectedSplatBuffer;
+            StructuredBuffer<uint> _OrderBuffer;
+            StructuredBuffer<uint> _SplatObjectIndexBuffer;
+            StructuredBuffer<SplatObjectInstanceData> _SplatObjectsBuffer;
 
             struct appdataId
             {
@@ -435,6 +475,7 @@
                 float4 vertex : SV_POSITION;
                 half2 uv : TEXCOORD0;
                 half maxRadiusSq : TEXCOORD1;
+                fixed4 objId : COLOR0;
             };
 
             v2fId vertSelectableId(appdataId v)
@@ -443,11 +484,19 @@
                 o.vertex = float4(0.0, 0.0, 2.0, 1.0);
                 o.uv = half2(0.0, 0.0);
                 o.maxRadiusSq = (half)0.0;
+                o.objId = _SelectableId;
 
                 uint subInstanceId = (uint)round(v.vertex.z);
                 uint globalSplatOrder = v.instanceID * 128U + subInstanceId;
                 if (globalSplatOrder >= _SplatCount)
                     return o;
+
+                if (_UseMultiObject != 0u)
+                {
+                    uint splatId = _OrderBuffer[globalSplatOrder];
+                    uint objIdx = _SplatObjectIndexBuffer[splatId];
+                    o.objId = (fixed4)_SplatObjectsBuffer[objIdx].selectableId;;
+                }
 
                 uint baseIdx = globalSplatOrder * 2u;
                 float4 centerClip = asfloat(_ProjectedSplatBuffer[baseIdx]);
@@ -463,7 +512,6 @@
                 float2 axis2 = float2(f16tof32(axesAndColor.y & 0xFFFFu), f16tof32(axesAndColor.y >> 16u));
                 float uvScale = f16tof32(axesAndColor.z & 0xFFFFu);
 
-                // Exact analytical radius where (1 - A)^4 * alpha = 0.25 -> A = 1 - (0.25 / alpha)^0.25
                 float maxRadiusSq = max(0.0, 1.0 - pow(0.25 / alpha, 0.25));
                 float tightClip = min(1.0, sqrt(maxRadiusSq));
 
@@ -477,9 +525,11 @@
             fixed4 fragSelectableId(v2fId i) : SV_Target
             {
                 clip(i.maxRadiusSq - dot(i.uv, i.uv));
-                return _SelectableId;
+                return i.objId;
             }
             ENDCG
         }
+
+
     }
 }

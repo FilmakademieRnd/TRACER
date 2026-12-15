@@ -26,6 +26,7 @@ https://opensource.org/licenses/MIT
 //! @version 0
 //! @date 11.03.2022
 
+using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using UnityEngine;
@@ -185,30 +186,45 @@ namespace tracer
         public class SceneNodeGeo : SceneNode
         {
             public int geoId;
-            public int materialId;
+            public int[] materialIds;
             public Float4 color;
 
-            // Basis(112) + geoId(4) + matId(4) + color(16) = 136
-            public override int FileStructureSize => 136;
+            // Base(112) + geoId(4) + color(16) + matCount(4) + materialIds(4 * count)
+            public override int FileStructureSize => 136 + ((materialIds != null) ? (materialIds.Length * 4) : 0);
 
             public override void Populate(BinaryReader reader)
             {
-                base.Populate(reader); // Liest die ersten 112 Bytes
+                base.Populate(reader); // Reads first 112 bytes
                 geoId = reader.ReadInt32();
-                materialId = reader.ReadInt32();
 
                 color.x = reader.ReadSingle(); color.y = reader.ReadSingle();
                 color.z = reader.ReadSingle(); color.w = reader.ReadSingle();
+
+                int matCount = reader.ReadInt32();
+                if (matCount > 0)
+                {
+                    materialIds = new int[matCount];
+                    for (int i = 0; i < matCount; i++)
+                        materialIds[i] = reader.ReadInt32();
+                }
+                else
+                {
+                    materialIds = Array.Empty<int>();
+                }
             }
 
             public override void Serialize(BinaryWriter writer)
             {
-                base.Serialize(writer); // Writes the 112 bytes base
+                base.Serialize(writer); // Writes 112 bytes base
                 writer.Write(geoId);
-                writer.Write(materialId);
 
                 writer.Write(color.x); writer.Write(color.y);
                 writer.Write(color.z); writer.Write(color.w);
+
+                int matCount = materialIds != null ? materialIds.Length : 0;
+                writer.Write(matCount);
+                for (int i = 0; i < matCount; i++)
+                    writer.Write(materialIds[i]);
             }
         }
 
@@ -475,6 +491,8 @@ namespace tracer
             public float[] boneWeights;
             //! The array of ints storing the bone indices.
             public int[] boneIndices;
+            //! The array of ints storing the index count for each submesh.
+            public int[] subMeshIndexCounts;
         };
 
         //!

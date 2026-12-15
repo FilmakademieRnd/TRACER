@@ -110,8 +110,9 @@ namespace tracer{
         }
 
         // gets called when sceneManager emits a sceneReady event
-        public void OnSceneReady(object sender, EventArgs e){  
+        public void OnSceneReady(object sender, EventArgs e){
             ModifyMaterialsForIDs();
+            UpdateIDTexture(); // Pre-warm ID buffer immediately so the very first click/controller press has valid IDs
 
             switch (calcBehaviour) {
                 case CalculationBehaviourEnum.ongoing:
@@ -393,8 +394,6 @@ namespace tracer{
             // Perform the render
             mainCam.RenderWithShader(objectIdShader, SelectableTypeName);
 
-			// render splats for selection
-            mainCam.RenderWithShader(objectIdShader, SelectableTypeName);
             GsplatRenderer.RenderSelectableIds(mainCam, gpuTexture, selectableLayer);							  
             // Restore camera state
             mainCam.targetTexture   = oldRenderTexture;
@@ -481,34 +480,37 @@ namespace tracer{
         //! @param screen-pos position we should use to check
         //! TODO: add buffer, add var to deny buffer
         //!
-        public OperationLayer EvaluateOperationLayer(Vector2 screenPos){
-            //if in buffer, return this
-            if(Is2DUI(screenPos)){
-                if(SHOW_DEBUG_LOG)
+        public OperationLayer EvaluateOperationLayer(Vector2 screenPos)
+        {
+            if (Is2DUI(screenPos))
+            {
+                if (SHOW_DEBUG_LOG)
                     Debug.Log("OperationLayer <color=grey>2DUI</color>");
                 return OperationLayer.UI2D;
-            }else if(Is3DUI(screenPos)){
-                if(SHOW_DEBUG_LOG)
+            }
+            else if (Is3DUI(screenPos))
+            {
+                if (SHOW_DEBUG_LOG)
                     Debug.Log("OperationLayer <color=grey>3DUI</color>");
                 return OperationLayer.UI3D;
-            }else if (IsSceneObject(screenPos) || IsSceneObjectAtPixel(screenPos)) {
-                if(SHOW_DEBUG_LOG)
+            }
+            else if (IsSceneObjectAtPixel(screenPos) || IsSceneObject(screenPos))
+            {
+                if (SHOW_DEBUG_LOG)
                     Debug.Log("OperationLayer <color=grey>SCENEOBJECT</color>");
                 return OperationLayer.SCENEOBJECT;
-            }else{
-                if(SHOW_DEBUG_LOG)
+            }
+            else
+            {
+                if (SHOW_DEBUG_LOG)
                     Debug.Log("OperationLayer <color=grey>OTHER</color>");
                 return OperationLayer.OTHER;
             }
         }
 
-        //TODO: implement a buffering system for screenPos and all queries!
-
-        public SceneObject EvaluateSceneObject(Vector2 screenPos){
-            //how to implement an iterative selection of SceneObjects when clicking repeatingly at the same pos/obj?
-            //  -> maybe within another "EvaluateSceneObjectsIterative"
-
-            if (IsSceneObject(screenPos) || IsSceneObjectAtPixel(screenPos)) 
+        public SceneObject EvaluateSceneObject(Vector2 screenPos)
+        {
+            if (IsSceneObjectAtPixel(screenPos) || IsSceneObject(screenPos))
                 return m_sceneObjectWeHit;
 
             return null;
@@ -661,8 +663,9 @@ namespace tracer{
             if (currentSelection == null){
                 Vector2 screenCenter = new Vector2(0.5f, 0.5f);
 
-                foreach (var obj in sceneObjects){
-                    if (obj == null || !obj.gameObject.activeInHierarchy || !IsSelectableWithRole(obj, role)) continue;
+                foreach (var obj in sceneObjects)
+                {
+                    if (obj == null || obj == currentSelection || !obj.gameObject.activeInHierarchy || !IsSelectableWithRole(obj, role)) continue;
 
                     Vector3 vp = mainCam.WorldToViewportPoint(obj.transform.position);
 

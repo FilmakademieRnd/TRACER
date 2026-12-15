@@ -1001,9 +1001,11 @@ namespace tracer
                     else
                         objPack.vertices = Array.Empty<float>();
 
-                    // Indices
-                    int numIndices = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4));
+                    // Negative index count flags trailing multi-submesh counts (legacy .geo files always have >= 0)
+                    int rawIndices = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4));
                     dataIdx += 4;
+                    bool hasSubMeshes = rawIndices < 0;
+                    int numIndices = hasSubMeshes ? -rawIndices : rawIndices;
                     objPack.iSize = numIndices;
 
                     if (numIndices > 0)
@@ -1076,6 +1078,15 @@ namespace tracer
                     else
                         objPack.boneIndices = Array.Empty<int>();
 
+                    // Submeshes
+                    int subCount = Math.Max(1, BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4)));
+                    dataIdx += 4;
+
+                    objPack.subMeshIndexCounts = new int[subCount];
+                    int subByteLength = subCount * 4;
+                    MemoryMarshal.Cast<byte, int>(sourceSpan.Slice(dataIdx, subByteLength)).CopyTo(objPack.subMeshIndexCounts);
+                    dataIdx += subByteLength;
+
                     objectList.Add(objPack);
                 }
 
@@ -1138,22 +1149,27 @@ namespace tracer
                     return;
                 }
 
-                // calculate size
+                // Calculate total byte size
                 int totalSize = 0;
                 foreach (var objPack in objectList)
                 {
-                    totalSize += 5 * sizeof(int) +
+                    int subCount = (objPack.subMeshIndexCounts != null && objPack.subMeshIndexCounts.Length > 0)
+                        ? objPack.subMeshIndexCounts.Length
+                        : 1;
+
+                    totalSize += 6 * sizeof(int) +
                                  objPack.vSize * 3 * sizeof(float) +
                                  objPack.iSize * sizeof(int) +
                                  objPack.nSize * 3 * sizeof(float) +
                                  objPack.uvSize * 2 * sizeof(float) +
                                  objPack.bWSize * 4 * sizeof(float) +
-                                 objPack.bWSize * 4 * sizeof(int);
+                                 objPack.bWSize * 4 * sizeof(int) +
+                                 subCount * sizeof(int);
                 }
 
                 m_objectsByteData = new byte[totalSize];
 
-                // span access to target array
+                // Span access to target array
                 Span<byte> targetSpan = m_objectsByteData;
                 int dstIdx = 0;
 
@@ -1209,6 +1225,26 @@ namespace tracer
                     ReadOnlySpan<int> bISpan = objPack.boneIndices;
                     MemoryMarshal.AsBytes(bISpan).CopyTo(targetSpan.Slice(dstIdx, bIBytes));
                     dstIdx += bIBytes;
+
+                    // --- SUBMESHES ---
+                    bool hasSubArray = objPack.subMeshIndexCounts != null && objPack.subMeshIndexCounts.Length > 0;
+                    int subCount = hasSubArray ? objPack.subMeshIndexCounts.Length : 1;
+
+                    BitConverter.TryWriteBytes(targetSpan.Slice(dstIdx, sizeof(int)), subCount);
+                    dstIdx += sizeof(int);
+
+                    if (hasSubArray)
+                    {
+                        int subBytes = subCount * sizeof(int);
+                        ReadOnlySpan<int> subSpan = objPack.subMeshIndexCounts;
+                        MemoryMarshal.AsBytes(subSpan).CopyTo(targetSpan.Slice(dstIdx, subBytes));
+                        dstIdx += subBytes;
+                    }
+                    else
+                    {
+                        BitConverter.TryWriteBytes(targetSpan.Slice(dstIdx, sizeof(int)), objPack.iSize);
+                        dstIdx += sizeof(int);
+                    }
                 }
             }
 

@@ -1,6 +1,8 @@
 ﻿#ifndef GSPLAT_CORE_INCLUDED
 #define GSPLAT_CORE_INCLUDED
 
+#include "GsplatCommon.hlsl"
+
 struct SplatSource
 {
     uint order;

@@ -37,7 +37,9 @@ using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
 using Unity.Jobs;
 using Unity.Mathematics;
+using UnityEditor;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace tracer
 {
@@ -306,19 +308,37 @@ namespace tracer
         private SceneManager.SceneNode ParseMesh(Transform location, ref SceneManager.SceneDataHandler.SceneData sceneData)
         {
             SceneManager.SceneNodeGeo nodeGeo = new SceneManager.SceneNodeGeo();
-            nodeGeo.color.x = 0f;
-            nodeGeo.color.y = 0f;
-            nodeGeo.color.z = 0f;
-            nodeGeo.color.w = 1f;
+            nodeGeo.color.x = 0f; nodeGeo.color.y = 0f; nodeGeo.color.z = 0f; nodeGeo.color.w = 1f;
             nodeGeo.geoId = processGeometry(location.GetComponent<MeshFilter>().sharedMesh, ref sceneData);
 
-            if (location.GetComponent<Renderer>() != null)
+            Renderer rend = location.GetComponent<Renderer>();
+            if (rend != null && rend.sharedMaterials != null && rend.sharedMaterials.Length > 0)
             {
-                processMaterial(nodeGeo, location.GetComponent<Renderer>().material, ref sceneData);
+                Material[] mats = rend.sharedMaterials;
+                nodeGeo.materialIds = new int[mats.Length];
+                for (int m = 0; m < mats.Length; m++)
+                {
+                    nodeGeo.materialIds[m] = processMaterial(mats[m], ref sceneData);
+                }
+
+                // Fallback node color from primary material if present
+                if (mats[0] != null && mats[0].HasProperty("_Color"))
+                {
+                    Color mainColor = mats[0].color;
+                    nodeGeo.color.x = mainColor.r;
+                    nodeGeo.color.y = mainColor.g;
+                    nodeGeo.color.z = mainColor.b;
+                    nodeGeo.color.w = mainColor.a;
+                }
+            }
+            else
+            {
+                nodeGeo.materialIds = Array.Empty<int>();
             }
 
             return nodeGeo;
         }
+
 
         //!
         //! Function for creating a TRACER gaussian splat node out of an Unity object.
@@ -363,7 +383,7 @@ namespace tracer
 
             SkinnedMeshRenderer sRenderer = location.GetComponent<SkinnedMeshRenderer>();
 
-            // 1. Farbe zuweisen (Float4)
+            // 1. Assign default fallback color (Float4)
             nodeGeo.color.x = 0f;
             nodeGeo.color.y = 0f;
             nodeGeo.color.z = 0f;
@@ -372,21 +392,19 @@ namespace tracer
             nodeGeo.geoId = processGeometry(sRenderer.sharedMesh, ref sceneData);
             nodeGeo.characterRootID = gameObjectList.IndexOf(location.GetComponentInParent<Animator>().gameObject);
 
-            // 2. Bound Center zuweisen (Float3)
+            // 2. Assign Bound Center (Float3)
             nodeGeo.boundCenter.x = sRenderer.localBounds.center.x;
             nodeGeo.boundCenter.y = sRenderer.localBounds.center.y;
             nodeGeo.boundCenter.z = sRenderer.localBounds.center.z;
 
-            // 3. Bound Extents zuweisen (Float3)
+            // 3. Assign Bound Extents (Float3)
             nodeGeo.boundExtents.x = sRenderer.localBounds.extents.x;
             nodeGeo.boundExtents.y = sRenderer.localBounds.extents.y;
             nodeGeo.boundExtents.z = sRenderer.localBounds.extents.z;
 
             nodeGeo.bindPoseLength = sRenderer.sharedMesh.bindposes.Length;
 
-            // 4. Bind Poses befüllen
-            // Die Zeile "nodeGeo.bindPoses = new float[...]" fällt weg, da Float1584 bereits festen Speicher hat.
-            // Wir begrenzen die Schleife zur Sicherheit auf maximal 99 Poses, um den Puffer der Struktur nicht zu überschreiten.
+            // 4. Populate Bind Poses (clamped to fixed 99-pose buffer capacity)
             int maxPoses = Math.Min(nodeGeo.bindPoseLength, 99);
             for (int i = 0; i < maxPoses; i++)
             {
@@ -409,24 +427,45 @@ namespace tracer
                 nodeGeo.bindPoses[baseIdx + 15] = sRenderer.sharedMesh.bindposes[i].m33;
             }
 
-            // 5. Bone IDs vorinitialisieren (Enumerable.Repeat fällt weg, da Int99 bereits existiert)
+            // 5. Initialize Bone IDs
             for (int i = 0; i < 99; i++)
             {
                 nodeGeo.skinnedMeshBoneIDs[i] = -1;
             }
 
-            // 6. Tatsächliche Bones eintragen
+            // 6. Populate actual Bone IDs
             int maxBones = Math.Min(sRenderer.bones.Length, 99);
             for (int i = 0; i < maxBones; i++)
             {
                 nodeGeo.skinnedMeshBoneIDs[i] = gameObjectList.IndexOf(sRenderer.bones[i].gameObject);
             }
 
-            processMaterial(nodeGeo, sRenderer.material, ref sceneData);
+            // 7. Process all shared materials for multi-material skinned meshes
+            Material[] mats = sRenderer.sharedMaterials;
+            if (mats != null && mats.Length > 0)
+            {
+                nodeGeo.materialIds = new int[mats.Length];
+                for (int m = 0; m < mats.Length; m++)
+                {
+                    nodeGeo.materialIds[m] = processMaterial(mats[m], ref sceneData);
+                }
+
+                if (mats[0] != null && mats[0].HasProperty("_Color"))
+                {
+                    Color mainColor = mats[0].color;
+                    nodeGeo.color.x = mainColor.r;
+                    nodeGeo.color.y = mainColor.g;
+                    nodeGeo.color.z = mainColor.b;
+                    nodeGeo.color.w = mainColor.a;
+                }
+            }
+            else
+            {
+                nodeGeo.materialIds = Array.Empty<int>();
+            }
 
             return nodeGeo;
         }
-
 
         //!
         //! Fills a given list with Unity Game Objects by traversing the scene object tree.
@@ -458,20 +497,25 @@ namespace tracer
         //! @material The Unity material containing the properties to be added.
         //! @param sceneData A reference to the structure that will store the serialised scene data. 
         //!
-        private void processMaterial(SceneManager.SceneNodeGeo node, Material material, ref SceneManager.SceneDataHandler.SceneData sceneData)
+        //!
+        //! Serialises a Unity material into a TRACER Material Package and adds it to the given
+        //! list, if it does not already contain the material. Otherwise returns the reference ID of the
+        //! already existing material.
+        //!
+        //! @param material The Unity material to be serialized.
+        //! @param sceneData A reference to the structure that will store the serialised scene data.
+        //! @return The reference ID for the material, or -1 if invalid.
+        //!
+        private int processMaterial(Material material, ref SceneManager.SceneDataHandler.SceneData sceneData)
         {
             if (material == null || material.shader == null)
-            {
-                node.materialId = -1;
-                return;
-            }
+                return -1;
 
             for (int i = 0; i < sceneData.materialList.Count; i++)
             {
                 if (sceneData.materialList[i].materialID == material.GetInstanceID())
                 {
-                    node.materialId = i;
-                    return; // Stop processing to prevent duplicate material entries in the file
+                    return i; // Stop processing to prevent duplicate material entries in the file
                 }
             }
 
@@ -532,7 +576,6 @@ namespace tracer
                     // Color (4 floats = 16 bytes)
                     case 0:
                         Color color = material.GetColor(shaderPropertyId);
-                        // Cast the 16-byte slice directly into a Color layout and write it instantly
                         MemoryMarshal.Write(propertiesSpan.Slice(dstIdx, 16), ref color);
                         dstIdx += 16;
                         break;
@@ -578,22 +621,13 @@ namespace tracer
                 }
             }
 
-            // Apply main geometry node fallback color if present
-            if (material.HasProperty("_Color"))
-            {
-                Color mainColor = material.color;
-                node.color.x = mainColor.r;
-                node.color.y = mainColor.g;
-                node.color.z = mainColor.b;
-                node.color.w = mainColor.a;
-            }
-
             matPack.type = 0;
             matPack.src = shader.name;
 
             sceneData.materialList.Add(matPack);
-            node.materialId = sceneData.materialList.Count - 1;
+            return sceneData.materialList.Count - 1;
         }
+
 
         //!
         //! Serialises a Unity mesh into a TRACER Object Package and adds it to the given 
@@ -735,6 +769,11 @@ namespace tracer
                 objPack.boneIndices = Array.Empty<int>();
             }
 
+            int subCount = Math.Max(1, mesh.subMeshCount);
+            objPack.subMeshIndexCounts = new int[subCount];
+            for (int s = 0; s < subCount; s++)
+                objPack.subMeshIndexCounts[s] = (int)mesh.GetIndexCount(s);
+
             objPack.mesh = mesh;
             sceneData.objectList.Add(objPack);
 
@@ -832,11 +871,19 @@ namespace tracer
         //! @textureList The list to add the serialised texture to.
         //! @return The reference ID for texture. 
         //!
+        //!
+        //! Serialises a Unity texture into a TRACER Texture Package and adds it to the given
+        //! list, if it does not already contain the texture. Otherwise returns the reference ID of the
+        //! already existing texture.
+        //!
+        //! @param texture The texture to be serialized.
+        //! @param textureList The list to add the serialised texture to.
+        //! @return The reference ID for texture.
+        //!
         private int processTexture(Texture2D texture, ref List<SceneManager.TexturePackage> textureList)
         {
             if (texture == null) return -1;
 
-            // Prüfen, ob diese Textur-Instanz bereits verarbeitet wurde
             for (int i = 0; i < textureList.Count; i++)
             {
                 if (textureList[i].texture == texture)
@@ -855,48 +902,63 @@ namespace tracer
             {
                 if (texture.isReadable)
                 {
-                    // Direkter, schneller CPU-Zugriff (Zero-Allocation via NativeArray)
-                    NativeArray<byte> nativeData = texture.GetRawTextureData<byte>();
-                    texPack.colorMapDataSize = nativeData.Length;
-
-                    if (texPack.colorMapDataSize > 0)
-                    {
-                        texPack.colorMapData = new byte[texPack.colorMapDataSize];
-                        nativeData.AsReadOnlySpan().CopyTo(texPack.colorMapData);
-                    }
-                    else
-                    {
-                        texPack.colorMapData = Array.Empty<byte>();
-                    }
+                    texPack.colorMapData = texture.GetRawTextureData();
+                    texPack.colorMapDataSize = texPack.colorMapData.Length;
                 }
                 else
                 {
-                    // GPU-Readback-Pfad für Texturen mit makeNoLongerReadable = true
-                    RenderTexture tempRT = RenderTexture.GetTemporary(texture.width, texture.height, 0, RenderTextureFormat.ARGB32);
-                    Graphics.Blit(texture, tempRT);
+                    bool extractedCompressed = false;
 
-                    RenderTexture previousActive = RenderTexture.active;
-                    RenderTexture.active = tempRT;
+#if UNITY_EDITOR
+                    string assetPath = AssetDatabase.GetAssetPath(texture);
+                    if (!string.IsNullOrEmpty(assetPath) && AssetImporter.GetAtPath(assetPath) is TextureImporter texImporter)
+                    {
+                        bool prevReadable = texImporter.isReadable;
+                        try
+                        {
+                            texImporter.isReadable = true;
+                            texImporter.SaveAndReimport();
 
-                    Texture2D readableTex = new Texture2D(texture.width, texture.height, TextureFormat.RGBA32, false);
-                    readableTex.ReadPixels(new Rect(0, 0, tempRT.width, tempRT.height), 0, 0);
-                    // Kein readableTex.Apply() nötig! ReadPixels füllt bereits den CPU-Buffer für GetRawTextureData.
+                            texPack.colorMapData = texture.GetRawTextureData();
+                            texPack.colorMapDataSize = texPack.colorMapData.Length;
+                            extractedCompressed = true;
+                        }
+                        finally
+                        {
+                            if (texImporter.isReadable != prevReadable)
+                            {
+                                texImporter.isReadable = prevReadable;
+                                texImporter.SaveAndReimport();
+                            }
+                        }
+                    }
+#endif
 
-                    // WICHTIG: Format im Paket aktualisieren, da die Daten jetzt unkomprimiertes RGBA32 sind
-                    texPack.format = TextureFormat.RGBA32;
+                    if (!extractedCompressed)
+                    {
+                        // Runtime fallback for non-readable textures outside the Editor
+                        RenderTexture tempRT = RenderTexture.GetTemporary(texture.width, texture.height, 0, RenderTextureFormat.ARGB32);
+                        Graphics.Blit(texture, tempRT);
 
-                    NativeArray<byte> fallbackNativeData = readableTex.GetRawTextureData<byte>();
-                    texPack.colorMapDataSize = fallbackNativeData.Length;
-                    texPack.colorMapData = new byte[texPack.colorMapDataSize];
-                    fallbackNativeData.AsReadOnlySpan().CopyTo(texPack.colorMapData);
+                        RenderTexture previousActive = RenderTexture.active;
+                        RenderTexture.active = tempRT;
 
-                    // Temporäre Ressourcen sofort wieder freigeben
-                    RenderTexture.active = previousActive;
-                    RenderTexture.ReleaseTemporary(tempRT);
-                    UnityEngine.Object.DestroyImmediate(readableTex);
+                        Texture2D readableTex = new Texture2D(texture.width, texture.height, TextureFormat.RGBA32, false);
+                        readableTex.ReadPixels(new Rect(0, 0, tempRT.width, tempRT.height), 0, 0);
+
+                        texPack.format = TextureFormat.RGBA32;
+                        NativeArray<byte> fallbackData = readableTex.GetRawTextureData<byte>();
+                        texPack.colorMapDataSize = fallbackData.Length;
+                        texPack.colorMapData = new byte[texPack.colorMapDataSize];
+                        fallbackData.AsReadOnlySpan().CopyTo(texPack.colorMapData);
+
+                        RenderTexture.active = previousActive;
+                        RenderTexture.ReleaseTemporary(tempRT);
+                        UnityEngine.Object.DestroyImmediate(readableTex);
+                    }
                 }
             }
-            catch (System.Exception e)
+            catch (Exception e)
             {
                 Helpers.Log($"Failed to extract texture payload for '{texture.name}': {e.Message}", Helpers.logMsgType.ERROR);
                 texPack.colorMapData = Array.Empty<byte>();

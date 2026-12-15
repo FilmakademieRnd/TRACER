@@ -1,5 +1,6 @@
 #pragma kernel ProjectSplats
 #pragma target 4.5
+#include "GsplatCommon.hlsl"
 
 struct SceneLightData
 {
@@ -35,6 +36,11 @@ float4 _OrthoParams;
 float4x4 _MatrixM;
 float4x4 _MatrixMV;
 float4x4 _MatrixP;
+
+uint _UseMultiObject;
+
+StructuredBuffer<uint> _SplatObjectIndexBuffer;
+StructuredBuffer<SplatObjectInstanceData> _SplatObjectsBuffer;
 
 StructuredBuffer<uint4> _PositionBuffer;
 StructuredBuffer<uint> _EvaluatedColorBuffer;
@@ -159,8 +165,8 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
     if (orderId >= _SplatCount)
         return;
 
-    uint baseOut = orderId * 2u; 
-    uint splatId = _OrderBuffer[orderId]; 
+    uint baseOut = orderId * 2u;
+    uint splatId = _OrderBuffer[orderId];
     uint4 packedData = _PositionBuffer[splatId];
 
     // 1. Early alpha cull
@@ -171,6 +177,34 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
         return;
     }
 
+    // Resolve per-object transforms and parameters when multi-object pooling is active
+    float4x4 activeM = _MatrixM;
+    float4x4 activeMV = _MatrixMV;
+    float activeScale = _ScaleFactor;
+    float activeBrightness = _Brightness;
+    float4 activeHighlight = _HighlightColor;
+    uint activeRelight = _EnableRelighting;
+    float activeRelightStr = _RelightStrength;
+    uint activeRecvShadow = _ReceiveShadows;
+    float activeShadowStr = _ShadowStrength;
+    uint hasEvalColor = _UseEvaluatedColor;
+
+    if (_UseMultiObject != 0u)
+    {
+        uint objIdx = _SplatObjectIndexBuffer[splatId];
+        SplatObjectInstanceData obj = _SplatObjectsBuffer[objIdx];
+        activeM = obj.matrixM;
+        activeMV = obj.matrixMV;
+        activeScale = obj.paramsVec.x;
+        activeBrightness = obj.paramsVec.y;
+        activeHighlight = obj.highlightColor;
+        activeRelight = obj.flagsVec.x;
+        activeRecvShadow = obj.flagsVec.y;
+        activeRelightStr = asfloat(obj.flagsVec.z);
+        activeShadowStr = asfloat(obj.flagsVec.w);
+        hasEvalColor = (asint(obj.paramsVec.z) > 0) ? 1u : 0u;
+    }
+
     // 2. Transform center & near-lens / frustum cull
     float3 modelCenter = float3(
         f16tof32(packedData.y & 0xFFFFu),
@@ -178,7 +212,7 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
         f16tof32(packedData.z & 0xFFFFu)
     );
 
-    float4 centerView = mul(_MatrixMV, float4(modelCenter, 1.0));
+    float4 centerView = mul(activeMV, float4(modelCenter, 1.0));
     if (centerView.z > 0.0)
     {
         _ProjectedSplatBuffer[baseOut] = uint4(0, 0, 0, 0);
@@ -221,7 +255,7 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
         covA.z, covB.y, covB.z
     );
 
-   // 4. Project covariance to 2D screen-space ellipse
+    // 4. Project covariance to 2D screen-space ellipse
     float3 viewDir = centerView.xyz / centerView.w;
     float focal = _ScreenParams.x * _MatrixP[0][0];
     float3 v = (_OrthoParams.w == 1.0) ? float3(0.0, 0.0, 1.0) : viewDir;
@@ -229,7 +263,7 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
     float J1 = focal / v.z;
     float2 J2 = -J1 / v.z * v.xy;
     float3x3 J = float3x3(J1, 0.0, J2.x, 0.0, J1, J2.y, 0.0, 0.0, 0.0);
-    float3x3 T = mul(J, (float3x3) _MatrixMV);
+    float3x3 T = mul(J, (float3x3) activeMV);
     float3x3 cov2D = mul(mul(T, Vrk), transpose(T));
 
     float diagonal1 = cov2D[0][0] + 0.3;
@@ -250,7 +284,6 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
     float l1 = 2.0 * min(sqrt(2.0 * lambda1), vmin);
     float l2 = 2.0 * min(sqrt(2.0 * lambda2), vmin);
 
-    // optimisation val also be set to l1 < 0.8 && l2 < 0.8
     if (l1 < 0.8 && l2 < 0.8)
     {
         _ProjectedSplatBuffer[baseOut] = uint4(0, 0, 0, 0);
@@ -267,7 +300,7 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
 
     float2 diagonalVector = normalize(float2(offDiagonal, lambda1 - diagonal1));
     float clip = min(1.0, sqrt(-log((1.0 / 255.0) / alpha)) * 0.5);
-    float uvScale = _ScaleFactor * clip;
+    float uvScale = activeScale * clip;
 
     float2 axis1 = (l1 * diagonalVector) * c * uvScale;
     float2 axis2 = (l2 * float2(diagonalVector.y, -diagonalVector.x)) * c * uvScale;
@@ -290,7 +323,7 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
 
     // 6. Resolve base RGB color (SH0 or SH1-3 evaluated)
     float3 rgb;
-    if (_UseEvaluatedColor != 0u)
+    if (hasEvalColor != 0u)
     {
         uint packedEval = _EvaluatedColorBuffer[splatId];
         float3 encShRgb = float3(
@@ -318,14 +351,17 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
         rgb = GammaToLinearApprox(rgb);
 
     // 7. OPTIONAL DYNAMIC RELIGHTING, SHADOW RECEIVING & PLANARITY-AWARE FRESNEL
-    bool hasRelight = (_EnableRelighting != 0u && _RelightStrength > 0.001);
-    bool hasShadow = (_ReceiveShadows != 0u);
-    bool hasHighlight = (_HighlightColor.a > 0.001);
+    bool hasRelight = (activeRelight != 0u && activeRelightStr > 0.001);
+    bool hasShadow = (activeRecvShadow != 0u);
+    bool hasHighlight = (activeHighlight.a > 0.001);
 
     if (hasRelight || hasShadow || hasHighlight)
     {
-        float3 worldPos = mul(_MatrixM, float4(modelCenter, 1.0)).xyz;
-        float shadowAtten = hasShadow ? SampleSplatShadow(worldPos) : 1.0;
+        float3 worldPos = mul(activeM, float4(modelCenter, 1.0)).xyz;
+        float shadowFactor = hasShadow ? SampleSplatShadow(worldPos) : 1.0;
+        // Adjust shadow intensity per object if activeShadowStr differs from global _ShadowStrength
+        float rawLit = (_ShadowStrength > 0.0001) ? saturate(1.0 - (1.0 - shadowFactor) / _ShadowStrength) : shadowFactor;
+        float shadowAtten = lerp(1.0, rawLit, activeShadowStr);
 
         float3 worldNormal = float3(0.0, 1.0, 0.0);
         float3 toCam = float3(0.0, 0.0, 1.0);
@@ -356,7 +392,7 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
             }
             // Gentle planarity weight: only pure needles/spheres (sMin ~= sMid) are attenuated
             planarity = saturate(1.0 - (sMin / max(sMid, 1e-5)) * 1.15);
-            worldNormal = normalize(mul((float3x3) _MatrixM, localNormal));
+            worldNormal = normalize(mul((float3x3) activeM, localNormal));
             toCam = normalize(_WorldSpaceCameraPos - worldPos);
             if (dot(worldNormal, toCam) < 0.0)
                 worldNormal = -worldNormal;
@@ -393,7 +429,7 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
                 }
             }
             float3 relitRgb = rgb * totalLight;
-            rgb = lerp(rgb, relitRgb, _RelightStrength);
+            rgb = lerp(rgb, relitRgb, activeRelightStr);
         }
         else if (hasShadow)
         {
@@ -402,24 +438,20 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
         if (hasHighlight)
         {
             float ndotv = saturate(dot(worldNormal, toCam));
-
-            // Crisp silhouette rim without squaring planarity or dimming by base tint alpha
+// Crisp silhouette rim without squaring planarity or dimming by base tint alpha
             float rim = smoothstep(0.42, 0.92, 1.0 - ndotv);
             float fresnel = (rim * rim) * lerp(0.35, 1.0, planarity);
-
-            float highlightFactor = saturate(0.14 * _HighlightColor.a + fresnel * 0.85);
-            rgb = lerp(rgb, _HighlightColor.rgb * 1.35, highlightFactor);
+            float highlightFactor = saturate(0.14 * activeHighlight.a + fresnel * 0.85);
+            rgb = lerp(rgb, activeHighlight.rgb * 1.35, highlightFactor);
         }
     }
-
-    rgb *= _Brightness;
-    
-    // 8. Pack output into compact 32 bytes (2 x uint4)
+    rgb *= activeBrightness;
+// 8. Pack output into compact 32 bytes (2 x uint4)
     _ProjectedSplatBuffer[baseOut] = asuint(centerProj);
     uint packedAxis1 = f32tof16(axis1.x) | (f32tof16(axis1.y) << 16u);
     uint packedAxis2 = f32tof16(axis2.x) | (f32tof16(axis2.y) << 16u);
     uint packedUVScale = f32tof16(uvScale);
-    // Reinhard-compress HDR RGB [0..inf) into [0..1) for 8-bit storage without highlight clipping
+// Reinhard-compress HDR RGB [0..inf) into [0..1) for 8-bit storage without highlight clipping
     float3 encodedRgb = rgb / (1.0 + max(rgb, 0.0));
     uint4 qRGBA = (uint4) round(saturate(float4(encodedRgb, alpha)) * 255.0);
     uint packedColor = qRGBA.r | (qRGBA.g << 8u) | (qRGBA.b << 16u) | (qRGBA.a << 24u);

@@ -401,8 +401,10 @@ namespace tracer
                 {
                     tex_2d = new Texture2D(2, 2);
 
-                    if (tex_2d.LoadImage(texPack.colorMapData))
-                        tex_2d.Apply(updateMipmaps: false, makeNoLongerReadable: true);
+                    if (tex_2d.LoadImage(texPack.colorMapData, markNonReadable: true))
+                    {
+                        // Successfully decoded PNG/JPG directly into GPU memory
+                    }
                 }
 
                 SceneTextureList.Add(tex_2d);
@@ -466,29 +468,23 @@ namespace tracer
                 // Triangles / Indices
                 if (objPack.indices != null)
                 {
-                    mesh.triangles = objPack.indices;
-                }
-
-                // Bone Weights: Optimized struct assignment loop
-                if (objPack.bWSize > 0 && objPack.boneWeights != null && objPack.boneIndices != null)
-                {
-                    BoneWeight[] weights = new BoneWeight[objPack.bWSize];
-                    for (int i = 0; i < objPack.bWSize; i++)
+                    if (objPack.subMeshIndexCounts != null && objPack.subMeshIndexCounts.Length > 1)
                     {
-                        int idx4 = i * 4;
-                        weights[i] = new BoneWeight
+                        mesh.subMeshCount = objPack.subMeshIndexCounts.Length;
+                        int indexOffset = 0;
+                        for (int s = 0; s < objPack.subMeshIndexCounts.Length; s++)
                         {
-                            weight0 = objPack.boneWeights[idx4 + 0],
-                            weight1 = objPack.boneWeights[idx4 + 1],
-                            weight2 = objPack.boneWeights[idx4 + 2],
-                            weight3 = objPack.boneWeights[idx4 + 3],
-                            boneIndex0 = objPack.boneIndices[idx4 + 0],
-                            boneIndex1 = objPack.boneIndices[idx4 + 1],
-                            boneIndex2 = objPack.boneIndices[idx4 + 2],
-                            boneIndex3 = objPack.boneIndices[idx4 + 3]
-                        };
+                            int subLen = objPack.subMeshIndexCounts[s];
+                            int[] subTriangles = new int[subLen];
+                            Array.Copy(objPack.indices, indexOffset, subTriangles, 0, subLen);
+                            mesh.SetTriangles(subTriangles, s);
+                            indexOffset += subLen;
+                        }
                     }
-                    mesh.boneWeights = weights;
+                    else
+                    {
+                        mesh.triangles = objPack.indices;
+                    }
                 }
 
                 // Recalculate bounds for accurate camera culling since SetVertices was used
@@ -864,20 +860,9 @@ namespace tracer
             mainTransform.localScale = scl;
 
             // Use pattern matching to handle geometry nodes elegantly
+            // Use pattern matching to handle geometry nodes elegantly
             if (node is SceneManager.SceneNodeGeo nodeGeo)
             {
-                Material mat;
-                if (nodeGeo.materialId > -1 && nodeGeo.materialId < SceneMaterialList.Count)
-                {
-                    mat = SceneMaterialList[nodeGeo.materialId];
-                }
-                else
-                {
-                    // Replaced Shader.Find with our globally cached static shader reference
-                    mat = new Material(StandardShader);
-                    mat.color = new Color(nodeGeo.color[0], nodeGeo.color[1], nodeGeo.color[2], nodeGeo.color[3]);
-                }
-
                 // Add correct renderer type using modern C# type checks
                 Renderer renderer;
                 bool isSkinned = node is SceneManager.SceneNodeSkinnedGeo;
@@ -887,7 +872,32 @@ namespace tracer
                 else
                     renderer = objMain.AddComponent<MeshRenderer>();
 
-                renderer.material = mat;
+                if (nodeGeo.materialIds != null && nodeGeo.materialIds.Length > 0)
+                {
+                    Material[] sharedMats = new Material[nodeGeo.materialIds.Length];
+                    for (int m = 0; m < nodeGeo.materialIds.Length; m++)
+                    {
+                        int matId = nodeGeo.materialIds[m];
+                        if (matId > -1 && matId < SceneMaterialList.Count)
+                        {
+                            sharedMats[m] = SceneMaterialList[matId];
+                        }
+                        else
+                        {
+                            // Replaced Shader.Find with our globally cached static shader reference
+                            Material fallbackMat = new Material(StandardShader);
+                            fallbackMat.color = new Color(nodeGeo.color[0], nodeGeo.color[1], nodeGeo.color[2], nodeGeo.color[3]);
+                            sharedMats[m] = fallbackMat;
+                        }
+                    }
+                    renderer.sharedMaterials = sharedMats;
+                }
+                else
+                {
+                    Material fallbackMat = new Material(StandardShader);
+                    fallbackMat.color = new Color(nodeGeo.color[0], nodeGeo.color[1], nodeGeo.color[2], nodeGeo.color[3]);
+                    renderer.sharedMaterial = fallbackMat;
+                }
 
                 if (nodeGeo.geoId > -1 && nodeGeo.geoId < SceneMeshList.Count)
                 {
