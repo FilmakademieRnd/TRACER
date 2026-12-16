@@ -19,7 +19,7 @@ public class GsplatRenderer : MonoBehaviour
             get
             {
                 if (s_dummyBuffer == null || !s_dummyBuffer.IsValid())
-                    s_dummyBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 16);
+                    s_dummyBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 16, 16);
                 return s_dummyBuffer;
             }
         }
@@ -30,7 +30,7 @@ public class GsplatRenderer : MonoBehaviour
             get
             {
                 if (s_dummyRWBuffer == null || !s_dummyRWBuffer.IsValid())
-                    s_dummyRWBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 16);
+                    s_dummyRWBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 16, 16);
                 return s_dummyRWBuffer;
             }
         }
@@ -70,7 +70,8 @@ public class GsplatRenderer : MonoBehaviour
         public GraphicsBuffer GlobalHistBuffer { get; private set; }
 
         //!
-        //! Allocates VRAM structured buffers, Radix Sort scratch buffers, and uploads packed splat data.
+        //! Allocates persistent source VRAM buffers (PositionBuffer and optional SH buffers) and uploads packed splat data.
+        //! Sorting and projection scratch buffers are allocated lazily via EnsureSortAndProjectBuffers().
         //!
         //! @param packedSplats Native array of 16-byte packed uint4 splat structs.
         //! @param shLabels Native array of per-splat SH cluster indices.
@@ -89,18 +90,9 @@ public class GsplatRenderer : MonoBehaviour
             Bounds = bounds;
 
             PositionBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, GraphicsBuffer.UsageFlags.None, count, sizeof(uint) * 4);
-            OrderBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, GraphicsBuffer.UsageFlags.None, count, sizeof(uint));
-            DistanceBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, GraphicsBuffer.UsageFlags.None, count, sizeof(uint));
-            ProjectedSplatBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, GraphicsBuffer.UsageFlags.None, count * 2, sizeof(uint) * 4);
-
-            int threadBlocksCount = (count + 3839) / 3840;
-            GlobalHistBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 256 * 4, sizeof(uint));
-            PassHistBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, 256 * threadBlocksCount), sizeof(uint));
-            AltKeysBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count, sizeof(uint));
-            AltPayloadBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count, sizeof(uint));
-
             PositionBuffer.SetData(packedSplats, 0, 0, count);
 
+            // Allocate SH buffers ONLY if higher SH bands (1-3) are present
             if (shLabels.IsCreated && shLabels.Length > 0 && shCentroids.IsCreated && shCentroids.Length > 0)
             {
                 ScaleBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, GraphicsBuffer.UsageFlags.None, count, sizeof(uint));
@@ -111,8 +103,28 @@ public class GsplatRenderer : MonoBehaviour
 
                 EvaluatedColorBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, GraphicsBuffer.UsageFlags.None, count, sizeof(uint));
             }
+        }
 
-            NativeArray<uint> initialOrder = new NativeArray<uint>(count, Allocator.TempJob, NativeArrayOptions.UninitializedMemory);
+        //!
+        //! Lazily allocates per-resource Radix Sort and screen-space projection buffers when needed for rendering.
+        //!
+        public void EnsureSortAndProjectBuffers()
+        {
+            if (OrderBuffer != null && OrderBuffer.IsValid())
+                return;
+
+            int count = (int)SplatCount;
+            OrderBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, GraphicsBuffer.UsageFlags.None, count, sizeof(uint));
+            DistanceBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, GraphicsBuffer.UsageFlags.None, count, sizeof(uint));
+            ProjectedSplatBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, GraphicsBuffer.UsageFlags.None, count * 2, sizeof(uint) * 4);
+
+            int threadBlocksCount = (count + 3839) / 3840;
+            GlobalHistBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 256 * 4, sizeof(uint));
+            PassHistBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(1, 256 * threadBlocksCount), sizeof(uint));
+            AltKeysBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count, sizeof(uint));
+            AltPayloadBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, count, sizeof(uint));
+
+            NativeArray<uint> initialOrder = new NativeArray<uint>(count, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
             try
             {
                 for (int i = 0; i < count; i++) initialOrder[i] = (uint)i;
@@ -125,6 +137,20 @@ public class GsplatRenderer : MonoBehaviour
         }
 
         //!
+        //! Releases sorting and projection buffers while keeping source splat data intact (saves ~48 MB per 1M splats in multi-object mode).
+        //!
+        public void ReleaseSortAndProjectBuffers()
+        {
+            DisposeBuffer(OrderBuffer); OrderBuffer = null;
+            DisposeBuffer(DistanceBuffer); DistanceBuffer = null;
+            DisposeBuffer(ProjectedSplatBuffer); ProjectedSplatBuffer = null;
+            DisposeBuffer(AltKeysBuffer); AltKeysBuffer = null;
+            DisposeBuffer(AltPayloadBuffer); AltPayloadBuffer = null;
+            DisposeBuffer(PassHistBuffer); PassHistBuffer = null;
+            DisposeBuffer(GlobalHistBuffer); GlobalHistBuffer = null;
+        }
+
+        //!
         //! Releases all owned GPU structured buffers and Radix Sort scratch buffers.
         //!
         public void Dispose()
@@ -133,14 +159,7 @@ public class GsplatRenderer : MonoBehaviour
             DisposeBuffer(ScaleBuffer); ScaleBuffer = null;
             DisposeBuffer(SHCentroidsBuffer); SHCentroidsBuffer = null;
             DisposeBuffer(EvaluatedColorBuffer); EvaluatedColorBuffer = null;
-            DisposeBuffer(OrderBuffer); OrderBuffer = null;
-            DisposeBuffer(DistanceBuffer); DistanceBuffer = null;
-            DisposeBuffer(ProjectedSplatBuffer); ProjectedSplatBuffer = null;
-
-            DisposeBuffer(AltKeysBuffer); AltKeysBuffer = null;
-            DisposeBuffer(AltPayloadBuffer); AltPayloadBuffer = null;
-            DisposeBuffer(PassHistBuffer); PassHistBuffer = null;
-            DisposeBuffer(GlobalHistBuffer); GlobalHistBuffer = null;
+            ReleaseSortAndProjectBuffers();
         }
 
         private static void DisposeBuffer(GraphicsBuffer buf)
@@ -309,6 +328,12 @@ public class GsplatRenderer : MonoBehaviour
     private static readonly int k_useMultiObject = Shader.PropertyToID("_UseMultiObject");
     private static readonly int k_splatObjectIndexBuffer = Shader.PropertyToID("_SplatObjectIndexBuffer");
     private static readonly int k_splatObjectsBuffer = Shader.PropertyToID("_SplatObjectsBuffer");
+    private static readonly int k_copyCount = Shader.PropertyToID("_CopyCount");
+    private static readonly int k_dstOffset = Shader.PropertyToID("_DstOffset");
+    private static readonly int k_copySrc16 = Shader.PropertyToID("_CopySrc16");
+    private static readonly int k_copyDst16 = Shader.PropertyToID("_CopyDst16");
+    private static readonly int k_copySrc4 = Shader.PropertyToID("_CopySrc4");
+    private static readonly int k_copyDst4 = Shader.PropertyToID("_CopyDst4");
 
     [Header("GSplat settings")]
     public float m_Brightness = 1.0f;
@@ -522,6 +547,13 @@ public class GsplatRenderer : MonoBehaviour
     //!
     public void Initialize(RenderResource allocatedResource, int shBands)
     {
+        if (!SystemInfo.supportsComputeShaders)
+        {
+            Debug.LogWarning("[GsplatRenderer] Compute shaders / WebGPU not supported on this browser. Splat rendering disabled.");
+            enabled = false;
+            return;
+        }
+
         m_gpuResource = allocatedResource ?? throw new ArgumentNullException(nameof(allocatedResource));
 
         bool hasSHData = m_gpuResource.EvaluatedColorBuffer != null && m_gpuResource.ScaleBuffer != null;
@@ -555,7 +587,6 @@ public class GsplatRenderer : MonoBehaviour
 
         m_propertyBlock = new MaterialPropertyBlock();
         m_propertyBlock.SetInt(k_splatCount, (int)m_gpuResource.SplatCount);
-        m_propertyBlock.SetBuffer(k_projectBuffer, m_gpuResource.ProjectedSplatBuffer);
         m_propertyBlock.SetBuffer(k_posBuffer, m_gpuResource.PositionBuffer);
 
         if (SplatMaterial != null)
@@ -563,9 +594,6 @@ public class GsplatRenderer : MonoBehaviour
             for (int i = 0; i <= 4; i++) SplatMaterial.DisableKeyword($"SH_BANDS_{i}");
             SplatMaterial.EnableKeyword($"SH_BANDS_{m_shBands}");
         }
-
-        if (m_mainCamera != null && SortCompute != null)
-            ExecuteRadixSort(SortCompute, m_gpuResource, m_shBands, m_mainCamera.worldToCameraMatrix * transform.localToWorldMatrix, false);
 
         s_multiPoolDirty = true;
     }
@@ -625,6 +653,9 @@ public class GsplatRenderer : MonoBehaviour
             int idPass = singleRenderer.SplatMaterial != null ? singleRenderer.SplatMaterial.FindPass("SelectableId") : -1;
             if (idPass < 0) return;
 
+            singleRenderer.m_gpuResource.EnsureSortAndProjectBuffers();
+            singleRenderer.m_propertyBlock.SetBuffer(k_projectBuffer, singleRenderer.m_gpuResource.ProjectedSplatBuffer);
+
             singleRenderer.m_propertyBlock.SetInt(k_useMultiObject, 0);
             singleRenderer.m_propertyBlock.SetBuffer(k_orderBuffer, SortResource.DummyBuffer);
             singleRenderer.m_propertyBlock.SetBuffer(k_splatObjectIndexBuffer, SortResource.DummyBuffer);
@@ -651,6 +682,117 @@ public class GsplatRenderer : MonoBehaviour
         int multiInstances = (totalSplats + (int)GsplatSettings.SplatInstanceSize - 1) / (int)GsplatSettings.SplatInstanceSize;
         s_idCmd.DrawMeshInstancedProcedural(batchMesh, 0, s_multiMaterial, multiIdPass, multiInstances, s_multiPropertyBlock);
         Graphics.ExecuteCommandBuffer(s_idCmd);
+    }
+
+    //!
+    //! Renders world-space positions (xyz, 1.0) of active splat objects into a floating-point WorldPos RenderTexture.
+    //! Works with any camera (perspective main camera or orthographic top-down camera) via world-space billboard quads.
+    //!
+    //! @param cam Active camera rendering the WorldPos pass.
+    //! @param targetRT Destination RenderTexture (ARGBFloat or ARGBHalf) storing world positions.
+    //! @param layerMask Layer filter determining which objects are included.
+    //! @param excludeObject Optional GameObject to exclude from rendering (used for Height-over-Ground self-exclusion).
+    //!
+    public static void RenderWorldPositions(Camera cam, RenderTexture targetRT, LayerMask layerMask, GameObject excludeObject = null)
+    {
+        if (cam == null || targetRT == null || s_activeRenderers.Count == 0) return;
+
+        int validCount = 0;
+        GsplatRenderer singleRenderer = null;
+
+        for (int i = 0; i < s_activeRenderers.Count; i++)
+        {
+            GsplatRenderer r = s_activeRenderers[i];
+            if (r == null || !r.isActiveAndEnabled || r.m_gpuResource == null || r.m_gpuResource.SplatCount == 0)
+                continue;
+            if (excludeObject != null && (r.gameObject == excludeObject || r.transform.IsChildOf(excludeObject.transform)))
+                continue;
+            if ((layerMask.value & (1 << r.gameObject.layer)) == 0)
+                continue;
+
+            validCount++;
+            singleRenderer = r;
+        }
+
+        if (validCount == 0) return;
+
+        if (s_idCmd == null)
+            s_idCmd = new UnityEngine.Rendering.CommandBuffer { name = "GsplatWorldPos" };
+
+        s_idCmd.Clear();
+        s_idCmd.SetRenderTarget(targetRT.colorBuffer, targetRT.depthBuffer);
+        Mesh batchMesh = GsplatSettings.GetBatchMesh();
+
+        // Single-object path (or if another renderer was excluded leaving 1 active splat object)
+        if (validCount == 1 && (s_multiResource == null || excludeObject != null))
+        {
+            int wpPass = singleRenderer.SplatMaterial != null ? singleRenderer.SplatMaterial.FindPass("SplatWorldPos") : -1;
+            if (wpPass < 0) return;
+
+            singleRenderer.m_propertyBlock.SetInt(k_useMultiObject, 0);
+            singleRenderer.m_propertyBlock.SetMatrix(k_matrixM, singleRenderer.transform.localToWorldMatrix);
+            singleRenderer.m_propertyBlock.SetFloat(k_scaleFactor, singleRenderer.m_ScaleFactor);
+            singleRenderer.m_propertyBlock.SetBuffer(k_posBuffer, singleRenderer.m_gpuResource.PositionBuffer);
+            singleRenderer.m_propertyBlock.SetInt(k_splatCount, (int)singleRenderer.m_gpuResource.SplatCount);
+            singleRenderer.m_propertyBlock.SetBuffer(k_splatObjectIndexBuffer, SortResource.DummyBuffer);
+            singleRenderer.m_propertyBlock.SetBuffer(k_splatObjectsBuffer, SortResource.DummyBuffer);
+
+            int instanceCount = ((int)singleRenderer.m_gpuResource.SplatCount + (int)GsplatSettings.SplatInstanceSize - 1) / (int)GsplatSettings.SplatInstanceSize;
+            s_idCmd.DrawMeshInstancedProcedural(batchMesh, 0, singleRenderer.SplatMaterial, wpPass, instanceCount, singleRenderer.m_propertyBlock);
+            Graphics.ExecuteCommandBuffer(s_idCmd);
+            return;
+        }
+
+        if (s_multiResource == null || s_multiMaterial == null || s_multiPropertyBlock == null || s_multiObjectsBuffer == null || s_multiObjectIndexBuffer == null)
+            return;
+
+        int multiWpPass = s_multiMaterial.FindPass("SplatWorldPos");
+        if (multiWpPass < 0) return;
+
+        // If an object is excluded during Height-over-Ground, zero its scale in a temporary CPU copy so its splats cull immediately
+        bool restoredScale = false;
+        int excludedSlot = -1;
+        float savedScale = 1f;
+
+        if (excludeObject != null)
+        {
+            int slot = 0;
+            for (int i = 0; i < s_activeRenderers.Count && slot < k_maxMultiObjects; i++)
+            {
+                GsplatRenderer r = s_activeRenderers[i];
+                if (r == null || !r.isActiveAndEnabled || r.m_gpuResource == null || r.m_gpuResource.SplatCount == 0)
+                    continue;
+
+                if (r.gameObject == excludeObject || r.transform.IsChildOf(excludeObject.transform))
+                {
+                    excludedSlot = slot;
+                    savedScale = s_multiObjectDataArray[slot].paramsVec.x;
+                    s_multiObjectDataArray[slot].paramsVec.x = 0f;
+                    restoredScale = true;
+                    break;
+                }
+                slot++;
+            }
+            if (restoredScale)
+                s_multiObjectsBuffer.SetData(s_multiObjectDataArray, excludedSlot, excludedSlot, 1);
+        }
+
+        s_multiPropertyBlock.SetInt(k_useMultiObject, 1);
+        s_multiPropertyBlock.SetBuffer(k_posBuffer, s_multiResource.PositionBuffer);
+        s_multiPropertyBlock.SetInt(k_splatCount, (int)s_multiResource.SplatCount);
+        s_multiPropertyBlock.SetBuffer(k_splatObjectIndexBuffer, s_multiObjectIndexBuffer);
+        s_multiPropertyBlock.SetBuffer(k_splatObjectsBuffer, s_multiObjectsBuffer);
+
+        int totalSplats = (int)s_multiResource.SplatCount;
+        int multiInstances = (totalSplats + (int)GsplatSettings.SplatInstanceSize - 1) / (int)GsplatSettings.SplatInstanceSize;
+        s_idCmd.DrawMeshInstancedProcedural(batchMesh, 0, s_multiMaterial, multiWpPass, multiInstances, s_multiPropertyBlock);
+        Graphics.ExecuteCommandBuffer(s_idCmd);
+
+        if (restoredScale)
+        {
+            s_multiObjectDataArray[excludedSlot].paramsVec.x = savedScale;
+            s_multiObjectsBuffer.SetData(s_multiObjectDataArray, excludedSlot, excludedSlot, 1);
+        }
     }
 
     //!
@@ -683,6 +825,10 @@ public class GsplatRenderer : MonoBehaviour
         if (cam == null || cam == s_shadowCam || s_activeRenderers.Count == 0) return;
         if (cam.cameraType != CameraType.Game && cam.cameraType != CameraType.SceneView) return;
 
+        // Only render Splats for the primary main camera in Game mode (prevents multi-camera buffer overwrite & sort thrashing)
+        if (cam.cameraType == CameraType.Game && cam != Camera.main)
+            return;
+
         int validCount = 0;
         GsplatRenderer singleRenderer = null;
         for (int i = 0; i < s_activeRenderers.Count; i++)
@@ -711,6 +857,7 @@ public class GsplatRenderer : MonoBehaviour
 
         RenderMultiObjectPool(cam);
     }
+
     //!
     //! Sorts, projects, and submits the procedural draw call for a single active splat object.
     //!
@@ -720,15 +867,19 @@ public class GsplatRenderer : MonoBehaviour
     {
         if (m_gpuResource == null || SplatMaterial == null || ProjectCompute == null) return;
 
+        m_gpuResource.EnsureSortAndProjectBuffers();
+        m_propertyBlock.SetBuffer(k_projectBuffer, m_gpuResource.ProjectedSplatBuffer);
+
         Matrix4x4 mv = cam.worldToCameraMatrix * transform.localToWorldMatrix;
 
-        if (SortCompute != null && Time.unscaledTime - m_lastSortTime >= m_minSortInterval)
+        bool cameraChanged = (cam != m_lastSortCamera);
+        if (SortCompute != null && (cameraChanged || Time.unscaledTime - m_lastSortTime >= m_minSortInterval))
         {
             Vector3 currentPos = cam.transform.position;
             Quaternion currentRot = cam.transform.rotation;
             float posThresholdSqr = m_positionThreshold * m_positionThreshold;
 
-            if (cam != m_lastSortCamera || (currentPos - m_lastCameraPos).sqrMagnitude > posThresholdSqr || Quaternion.Angle(m_lastCameraRot, currentRot) > m_rotationThreshold || transform.hasChanged)
+            if (cameraChanged || (currentPos - m_lastCameraPos).sqrMagnitude > posThresholdSqr || Quaternion.Angle(m_lastCameraRot, currentRot) > m_rotationThreshold || transform.hasChanged)
             {
                 m_lastSortCamera = cam;
                 m_lastCameraPos = currentPos;
@@ -870,7 +1021,8 @@ public class GsplatRenderer : MonoBehaviour
 
         s_multiObjectsBuffer.SetData(s_multiObjectDataArray, 0, 0, slot);
 
-        if (Time.unscaledTime - s_multiLastSortTime >= primary.m_minSortInterval)
+        bool cameraChanged = (cam != s_multiLastSortCam);
+        if (cameraChanged || Time.unscaledTime - s_multiLastSortTime >= primary.m_minSortInterval)
         {
             Vector3 currentPos = cam.transform.position;
             Quaternion currentRot = cam.transform.rotation;
@@ -1223,7 +1375,7 @@ public class GsplatRenderer : MonoBehaviour
     }
 
     //!
-    //! Merges active splat objects into a unified GPU buffer pool using GC-free NativeArray transfers.
+    //! Merges active splat objects into a unified GPU buffer pool using pure GPU-to-GPU compute copies (WebGPU-safe).
     //!
     private static void RebuildMultiObjectPool()
     {
@@ -1234,12 +1386,16 @@ public class GsplatRenderer : MonoBehaviour
         int totalSplats = 0;
         int totalCentroids = 0;
         bool anySH = false;
+        ComputeShader copyShader = null;
 
         for (int i = 0; i < s_activeRenderers.Count && s_multiActiveCount < k_maxMultiObjects; i++)
         {
             GsplatRenderer r = s_activeRenderers[i];
             if (r == null || !r.isActiveAndEnabled || r.m_gpuResource == null || r.m_gpuResource.SplatCount == 0)
                 continue;
+
+            if (copyShader == null)
+                copyShader = r.ProjectCompute != null ? r.ProjectCompute : Resources.Load<ComputeShader>("Shader/GsplatProject");
 
             totalSplats += (int)r.m_gpuResource.SplatCount;
             if (r.m_shBands > 0 && r.m_gpuResource.ScaleBuffer != null && r.m_gpuResource.SHCentroidsBuffer != null)
@@ -1253,7 +1409,7 @@ public class GsplatRenderer : MonoBehaviour
 
         DisposeMultiObjectPool();
 
-        if (totalSplats <= 0 || s_multiActiveCount <= 1)
+        if (totalSplats <= 0 || s_multiActiveCount <= 1 || copyShader == null)
             return;
 
         using (NativeArray<uint4> emptySplats = new NativeArray<uint4>(totalSplats, Allocator.Temp, NativeArrayOptions.UninitializedMemory))
@@ -1262,6 +1418,11 @@ public class GsplatRenderer : MonoBehaviour
         {
             s_multiResource = new RenderResource(emptySplats, emptyLabels, emptyCentroids, totalSplats, new Bounds(Vector3.zero, Vector3.one * 1000f));
         }
+
+        s_multiResource.EnsureSortAndProjectBuffers();
+
+        int kernelCopy16 = copyShader.FindKernel("CopyBuffer16");
+        int kernelCopy4 = copyShader.FindKernel("CopyBuffer4");
 
         NativeArray<uint> objIndices = new NativeArray<uint>(totalSplats, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
         try
@@ -1279,21 +1440,29 @@ public class GsplatRenderer : MonoBehaviour
                 RenderResource src = r.m_gpuResource;
                 int count = (int)src.SplatCount;
 
-                // GraphicsBuffer.GetData requires managed arrays (T[])
-                uint4[] tmpPositions = new uint4[count];
-                src.PositionBuffer.GetData(tmpPositions);
-                s_multiResource.PositionBuffer.SetData(tmpPositions, 0, splatOffset, count);
+                // GPU-to-GPU copy of 16-byte packed splat structs
+                copyShader.SetInt(k_copyCount, count);
+                copyShader.SetInt(k_dstOffset, splatOffset);
+                copyShader.SetBuffer(kernelCopy16, k_copySrc16, src.PositionBuffer);
+                copyShader.SetBuffer(kernelCopy16, k_copyDst16, s_multiResource.PositionBuffer);
+                copyShader.Dispatch(kernelCopy16, (count + 255) / 256, 1, 1);
 
                 if (anySH && r.m_shBands > 0 && src.ScaleBuffer != null && src.SHCentroidsBuffer != null)
                 {
-                    uint[] tmpLabels = new uint[count];
-                    src.ScaleBuffer.GetData(tmpLabels);
-                    s_multiResource.ScaleBuffer.SetData(tmpLabels, 0, splatOffset, count);
+                    // GPU-to-GPU copy of 4-byte SH cluster indices
+                    copyShader.SetInt(k_copyCount, count);
+                    copyShader.SetInt(k_dstOffset, splatOffset);
+                    copyShader.SetBuffer(kernelCopy4, k_copySrc4, src.ScaleBuffer);
+                    copyShader.SetBuffer(kernelCopy4, k_copyDst4, s_multiResource.ScaleBuffer);
+                    copyShader.Dispatch(kernelCopy4, (count + 255) / 256, 1, 1);
 
+                    // GPU-to-GPU copy of 16-byte SH centroids
                     int centCount = src.SHCentroidsBuffer.count;
-                    float4[] tmpCentroids = new float4[centCount];
-                    src.SHCentroidsBuffer.GetData(tmpCentroids);
-                    s_multiResource.SHCentroidsBuffer.SetData(tmpCentroids, 0, centroidOffset, centCount);
+                    copyShader.SetInt(k_copyCount, centCount);
+                    copyShader.SetInt(k_dstOffset, centroidOffset);
+                    copyShader.SetBuffer(kernelCopy16, k_copySrc16, src.SHCentroidsBuffer);
+                    copyShader.SetBuffer(kernelCopy16, k_copyDst16, s_multiResource.SHCentroidsBuffer);
+                    copyShader.Dispatch(kernelCopy16, (centCount + 255) / 256, 1, 1);
 
                     s_multiShCentroidOffsets[activeSlot] = (uint)centroidOffset;
                     centroidOffset += centCount;
@@ -1309,6 +1478,7 @@ public class GsplatRenderer : MonoBehaviour
 
                 splatOffset += count;
                 activeSlot++;
+                src.ReleaseSortAndProjectBuffers();
             }
 
             s_multiObjectIndexBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, totalSplats, sizeof(uint));
@@ -1336,6 +1506,7 @@ public class GsplatRenderer : MonoBehaviour
         s_multiPropertyBlock.SetBuffer(k_posBuffer, s_multiResource.PositionBuffer);
         s_multiLastSortCam = null;
     }
+
 
     //!
     //! Releases all GPU buffers and materials owned by the merged multi-object pool.

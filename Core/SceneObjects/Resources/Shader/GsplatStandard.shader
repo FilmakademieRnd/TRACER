@@ -529,7 +529,121 @@
             }
             ENDCG
         }
+        // ====================================================================
+        // PASS 5: OBJECT WORLD POSITION 
+        // ====================================================================
+        Pass
+        {
+            Name "SplatWorldPos"
+            Tags { "LightMode" = "GsplatWorldPos" }
 
+            ZWrite On
+            ZTest LEqual
+            Cull Off
+
+            CGPROGRAM
+            #pragma vertex vertWorldPos
+            #pragma fragment fragWorldPos
+            #pragma target 4.5
+
+            #include "UnityCG.cginc"
+            #include "GsplatCommon.hlsl"
+
+            uint _SplatCount;
+            uint _UseMultiObject;
+            float _ScaleFactor;
+            float4x4 _MATRIX_M;
+
+            StructuredBuffer<uint4> _PositionBuffer;
+            StructuredBuffer<uint> _SplatObjectIndexBuffer;
+            StructuredBuffer<SplatObjectInstanceData> _SplatObjectsBuffer;
+
+            struct appdataWorldPos
+            {
+                float4 vertex : POSITION;
+                uint instanceID : SV_InstanceID;
+            };
+
+            struct v2fWorldPos
+            {
+                float4 vertex : SV_POSITION;
+                half2 uv : TEXCOORD0;
+                half maxRadiusSq : TEXCOORD1;
+                float3 worldPos : TEXCOORD2;
+            };
+
+            v2fWorldPos vertWorldPos(appdataWorldPos v)
+            {
+                v2fWorldPos o;
+                o.vertex = float4(0.0, 0.0, 2.0, 1.0);
+                o.uv = half2(0.0, 0.0);
+                o.maxRadiusSq = (half)0.0;
+                o.worldPos = float3(0.0, 0.0, 0.0);
+
+                uint subInstanceId = (uint)round(v.vertex.z);
+                uint splatId = v.instanceID * 128U + subInstanceId;
+                if (splatId >= _SplatCount)
+                    return o;
+
+                // Direct linear read (ZWrite handles exact nearest surface without _OrderBuffer)
+                uint4 packedData = _PositionBuffer[splatId];
+                float alpha = float((packedData.x >> 24u) & 0xFFu) * (1.0 / 255.0);
+                if (alpha <= 0.35)
+                    return o;
+
+                float4x4 activeM = _MATRIX_M;
+                float activeScale = _ScaleFactor;
+
+                if (_UseMultiObject != 0u)
+                {
+                    uint objIdx = _SplatObjectIndexBuffer[splatId];
+                    SplatObjectInstanceData obj = _SplatObjectsBuffer[objIdx];
+                    activeM = obj.matrixM;
+                    activeScale = obj.paramsVec.x;
+                }
+
+                float3 modelCenter = float3(
+                    f16tof32(packedData.y & 0xFFFFu),
+                    f16tof32((packedData.y >> 16u) & 0xFFFFu),
+                    f16tof32(packedData.z & 0xFFFFu)
+                );
+                float3 worldCenter = mul(activeM, float4(modelCenter, 1.0)).xyz;
+                o.worldPos = worldCenter;
+
+                // Decode max world-space splat radius for billboard extent
+                uint3 uScale = uint3(packedData.w & 0xFFu, (packedData.w >> 8u) & 0xFFu, (packedData.w >> 16u) & 0xFFu);
+                const float lnScaleStepLog2 = ((9.0 - (-12.0)) / 254.0) * 1.44269504089;
+                const float minScaleLog2 = -12.0 * 1.44269504089;
+                float3 scale = float3(
+                    (uScale.x == 0u) ? 0.0 : exp2(minScaleLog2 + float(uScale.x - 1u) * lnScaleStepLog2),
+                    (uScale.y == 0u) ? 0.0 : exp2(minScaleLog2 + float(uScale.y - 1u) * lnScaleStepLog2),
+                    (uScale.z == 0u) ? 0.0 : exp2(minScaleLog2 + float(uScale.z - 1u) * lnScaleStepLog2)
+                );
+                float maxAxis = max(scale.x, max(scale.y, scale.z)) * activeScale;
+                float objScale = length(float3(activeM[0][0], activeM[1][0], activeM[2][0]));
+                float worldRadius = maxAxis * objScale * 2.0;
+
+                float maxRadiusSq = max(0.0, 1.0 - pow(0.35 / alpha, 0.25));
+                float tightClip = min(1.0, sqrt(maxRadiusSq));
+
+                // Camera-aligned quad in world space (works identically for main camera and top-down ortho camera)
+                float3 camRight = UNITY_MATRIX_V[0].xyz;
+                float3 camUp = UNITY_MATRIX_V[1].xyz;
+                float3 worldVertex = worldCenter + (camRight * v.vertex.x + camUp * v.vertex.y) * (worldRadius * tightClip);
+
+                o.vertex = mul(UNITY_MATRIX_VP, float4(worldVertex, 1.0));
+                o.uv = (half2)(v.vertex.xy * tightClip);
+                o.maxRadiusSq = (half)maxRadiusSq;
+                return o;
+            }
+
+            float4 fragWorldPos(v2fWorldPos i) : SV_Target
+            {
+                clip(i.maxRadiusSq - dot(i.uv, i.uv));
+                return float4(i.worldPos, 1.0);
+            }
+            ENDCG
+        }
 
     }
 }

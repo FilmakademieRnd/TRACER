@@ -789,6 +789,12 @@ namespace tracer
         //!
         private int processGaussianSplats(GsplatRenderer splatRenderer, ref SceneManager.SceneDataHandler.SceneData sceneData)
         {
+            if (splatRenderer == null)
+                return -1;
+
+            if (sceneData.gaussianSpaltList == null)
+                sceneData.gaussianSpaltList = new List<SceneManager.GaussianSpaltPackage>();
+
 #if UNITY_EDITOR
             if (splatRenderer.EditorSplatAsset != null)
             {
@@ -809,11 +815,8 @@ namespace tracer
                 return sceneData.gaussianSpaltList.Count - 1;
             }
 #endif
-            if (splatRenderer == null || splatRenderer.GpuResource == null || splatRenderer.GpuResource.SplatCount == 0)
+            if (splatRenderer.GpuResource == null || splatRenderer.GpuResource.SplatCount == 0)
                 return -1;
-
-            if (sceneData.gaussianSpaltList == null)
-                sceneData.gaussianSpaltList = new List<SceneManager.GaussianSpaltPackage>();
 
             GsplatRenderer.RenderResource gpuRes = splatRenderer.GpuResource;
             int count = (int)gpuRes.SplatCount;
@@ -850,7 +853,12 @@ namespace tracer
 
                 float4[] rawCentroids = new float4[gsPack.shCentroidCount];
                 gpuRes.SHCentroidsBuffer.GetData(rawCentroids);
-                gsPack.compressedCentroids = GsplatCompression.CompressBytes(MemoryMarshal.AsBytes((ReadOnlySpan<float4>)rawCentroids));
+                byte[] lz4Centroids = GsplatCompression.CompressBytes(MemoryMarshal.AsBytes((ReadOnlySpan<float4>)rawCentroids));
+
+                // Prefix with 0xFF marker to distinguish raw LZ4 float4 centroids from 1025-byte SOG codebook format
+                gsPack.compressedCentroids = new byte[1 + lz4Centroids.Length];
+                gsPack.compressedCentroids[0] = 0xFF;
+                Buffer.BlockCopy(lz4Centroids, 0, gsPack.compressedCentroids, 1, lz4Centroids.Length);
             }
             else
             {
@@ -861,6 +869,7 @@ namespace tracer
             sceneData.gaussianSpaltList.Add(gsPack);
             return sceneData.gaussianSpaltList.Count - 1;
         }
+
 
         //!
         //! Serialises a Unity texture into a TRACER Texture Package and adds it to the given 

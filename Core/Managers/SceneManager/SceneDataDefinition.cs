@@ -310,7 +310,7 @@ namespace tracer
             public int shDegree;
 
             // base: SceneNode(112) + gsId(4) + shDegree(4)
-            public override int FileStructureSize => 124;
+            public override int FileStructureSize => 120;
 
             public override void Populate(BinaryReader reader)
             {

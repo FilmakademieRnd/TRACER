@@ -630,44 +630,54 @@ namespace tracer
                 NativeArray<float4> unpackedSHCentroids = default;
 
                 if (gsPack.shBands > 0 &&
-                    gsPack.compressedSHLabels != null && gsPack.compressedSHLabels.Length > 0 &&
-                    gsPack.compressedCentroids != null && gsPack.compressedCentroids.Length > 1025 &&
-                    gsPack.shCentroidCount > 0)
+                   gsPack.compressedSHLabels != null && gsPack.compressedSHLabels.Length > 0 &&
+                   gsPack.compressedCentroids != null && gsPack.compressedCentroids.Length > 1 &&
+                   gsPack.shCentroidCount > 0)
                 {
-                    // 2. Decompress 16-bit SH cluster labels and widen to uint32 for GPU buffer
-                    byte[] rawLabelsBytes = new byte[count * sizeof(ushort)];
-                    GsplatCompression.DecompressBytes(gsPack.compressedSHLabels, rawLabelsBytes);
-                    ReadOnlySpan<ushort> labels16 = MemoryMarshal.Cast<byte, ushort>(rawLabelsBytes);
-
+                    // 2. Decompress 16-bit SH cluster labels using Temp NativeArray (zero managed heap allocation)
                     packedSHLabels = new NativeArray<uint>(count, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
-                    for (int i = 0; i < count; i++)
-                        packedSHLabels[i] = labels16[i];
+                    using (NativeArray<byte> rawLabelsBytes = new NativeArray<byte>(count * sizeof(ushort), Allocator.Temp, NativeArrayOptions.UninitializedMemory))
+                    {
+                        GsplatCompression.DecompressBytes(gsPack.compressedSHLabels, rawLabelsBytes.AsSpan());
+                        ReadOnlySpan<ushort> labels16 = MemoryMarshal.Cast<byte, ushort>(rawLabelsBytes.AsReadOnlySpan());
+                        for (int i = 0; i < count; i++)
+                            packedSHLabels[i] = labels16[i];
+                    }
 
-                    // 3. Reconstruct float4 SH centroids from 1024-byte codebook + LZ4-compressed 3-byte RGB indices
+                    // 3. Reconstruct float4 SH centroids (either raw LZ4 float4s [0xFF] or 1025-byte SOG codebook)
                     unpackedSHCentroids = new NativeArray<float4>(gsPack.shCentroidCount, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
 
-                    bool centroidIsOpenCV = gsPack.compressedCentroids[0] != 0;
-                    ReadOnlySpan<float> codebook = MemoryMarshal.Cast<byte, float>(gsPack.compressedCentroids.AsSpan(1, 1024));
-
-                    byte[] rawRgb = new byte[gsPack.shCentroidCount * 3];
-                    GsplatCompression.DecompressRGB(gsPack.compressedCentroids.AsSpan(1025), rawRgb, gsPack.shCentroidCount);
-
                     byte centroidCoordMode = gsPack.compressedCentroids[0];
-                    int coeffsPerSplat = (gsPack.shBands == 1) ? 3 : (gsPack.shBands == 2) ? 8 : 15;
-                    float[] activeSigns = (centroidCoordMode == 1) ? shOpenCvSigns
-                                        : (centroidCoordMode == 2) ? shRubSigns
-                                        : shUnitySigns;
-
-                    for (int c = 0; c < gsPack.shCentroidCount; c++)
+                    if (centroidCoordMode == 0xFF)
                     {
-                        float sign = activeSigns[c % coeffsPerSplat];
-                        int b3 = c * 3;
-                        unpackedSHCentroids[c] = new float4(
-                            sign * codebook[rawRgb[b3]],
-                            sign * codebook[rawRgb[b3 + 1]],
-                            sign * codebook[rawRgb[b3 + 2]],
-                            0f
-                        );
+                        Span<byte> dstCentroidBytes = MemoryMarshal.AsBytes(unpackedSHCentroids.AsSpan());
+                        GsplatCompression.DecompressBytes(gsPack.compressedCentroids.AsSpan(1), dstCentroidBytes);
+                    }
+                    else if (gsPack.compressedCentroids.Length > 1025)
+                    {
+                        ReadOnlySpan<float> codebook = MemoryMarshal.Cast<byte, float>(gsPack.compressedCentroids.AsSpan(1, 1024));
+
+                        using (NativeArray<byte> rawRgb = new NativeArray<byte>(gsPack.shCentroidCount * 3, Allocator.Temp, NativeArrayOptions.UninitializedMemory))
+                        {
+                            GsplatCompression.DecompressRGB(gsPack.compressedCentroids.AsSpan(1025), rawRgb.AsSpan(), gsPack.shCentroidCount);
+
+                            int coeffsPerSplat = (gsPack.shBands == 1) ? 3 : (gsPack.shBands == 2) ? 8 : 15;
+                            float[] activeSigns = (centroidCoordMode == 1) ? shOpenCvSigns
+                                                : (centroidCoordMode == 2) ? shRubSigns
+                                                : shUnitySigns;
+
+                            for (int c = 0; c < gsPack.shCentroidCount; c++)
+                            {
+                                float sign = activeSigns[c % coeffsPerSplat];
+                                int b3 = c * 3;
+                                unpackedSHCentroids[c] = new float4(
+                                    sign * codebook[rawRgb[b3]],
+                                    sign * codebook[rawRgb[b3 + 1]],
+                                    sign * codebook[rawRgb[b3 + 2]],
+                                    0f
+                                );
+                            }
+                        }
                     }
                 }
 
@@ -688,7 +698,13 @@ namespace tracer
                 packedSplats.Dispose();
                 if (packedSHLabels.IsCreated) packedSHLabels.Dispose();
                 if (unpackedSHCentroids.IsCreated) unpackedSHCentroids.Dispose();
+
+                // Release compressed scene payload immediately to minimize Wasm heap peak on mobile/WebGPU
+                gsPack.compressedSplats = null;
+                gsPack.compressedSHLabels = null;
+                gsPack.compressedCentroids = null;
             }
+            GC.Collect(); // early cg cleanup to further reduce memory footprint on scene load
         }
 
 

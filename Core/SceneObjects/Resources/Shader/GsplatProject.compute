@@ -1,4 +1,6 @@
 #pragma kernel ProjectSplats
+#pragma kernel CopyBuffer16
+#pragma kernel CopyBuffer4
 #pragma target 4.5
 #include "GsplatCommon.hlsl"
 
@@ -456,4 +458,35 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
     uint4 qRGBA = (uint4) round(saturate(float4(encodedRgb, alpha)) * 255.0);
     uint packedColor = qRGBA.r | (qRGBA.g << 8u) | (qRGBA.b << 16u) | (qRGBA.a << 24u);
     _ProjectedSplatBuffer[baseOut + 1u] = uint4(packedAxis1, packedAxis2, packedUVScale, packedColor);
+}
+
+
+// Copy kernel
+uint _CopyCount;
+uint _DstOffset;
+
+StructuredBuffer<uint4> _CopySrc16;
+RWStructuredBuffer<uint4> _CopyDst16;
+
+StructuredBuffer<uint> _CopySrc4;
+RWStructuredBuffer<uint> _CopyDst4;
+
+[numthreads(256, 1, 1)]
+void CopyBuffer16(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _CopyCount)
+        return;
+
+    _CopyDst16[_DstOffset + i] = _CopySrc16[i];
+}
+
+[numthreads(256, 1, 1)]
+void CopyBuffer4(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _CopyCount)
+        return;
+
+    _CopyDst4[_DstOffset + i] = _CopySrc4[i];
 }

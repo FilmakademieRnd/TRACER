@@ -12,6 +12,8 @@
 #pragma target 4.5
 #pragma only_renderers webgpu
 
+#include "GsplatCommon.hlsl"
+
 // --- RENDER & SH UNIFORMS ---
 uint _SplatCount;
 int _SHDegree;
