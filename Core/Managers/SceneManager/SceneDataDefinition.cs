@@ -26,8 +26,10 @@ https://opensource.org/licenses/MIT
 //! @version 0
 //! @date 11.03.2022
 
+using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using UnityEngine;
 
 namespace tracer
@@ -185,30 +187,45 @@ namespace tracer
         public class SceneNodeGeo : SceneNode
         {
             public int geoId;
-            public int materialId;
+            public int[] materialIds;
             public Float4 color;
 
-            // Basis(112) + geoId(4) + matId(4) + color(16) = 136
-            public override int FileStructureSize => 136;
+            // Base(112) + geoId(4) + color(16) + matCount(4) + materialIds(4 * count)
+            public override int FileStructureSize => 136 + ((materialIds != null) ? (materialIds.Length * 4) : 0);
 
             public override void Populate(BinaryReader reader)
             {
-                base.Populate(reader); // Liest die ersten 112 Bytes
+                base.Populate(reader); // Reads first 112 bytes
                 geoId = reader.ReadInt32();
-                materialId = reader.ReadInt32();
 
                 color.x = reader.ReadSingle(); color.y = reader.ReadSingle();
                 color.z = reader.ReadSingle(); color.w = reader.ReadSingle();
+
+                int matCount = reader.ReadInt32();
+                if (matCount > 0)
+                {
+                    materialIds = new int[matCount];
+                    for (int i = 0; i < matCount; i++)
+                        materialIds[i] = reader.ReadInt32();
+                }
+                else
+                {
+                    materialIds = Array.Empty<int>();
+                }
             }
 
             public override void Serialize(BinaryWriter writer)
             {
-                base.Serialize(writer); // Writes the 112 bytes base
+                base.Serialize(writer); // Writes 112 bytes base
                 writer.Write(geoId);
-                writer.Write(materialId);
 
                 writer.Write(color.x); writer.Write(color.y);
                 writer.Write(color.z); writer.Write(color.w);
+
+                int matCount = materialIds != null ? materialIds.Length : 0;
+                writer.Write(matCount);
+                for (int i = 0; i < matCount; i++)
+                    writer.Write(materialIds[i]);
             }
         }
 
@@ -283,7 +300,8 @@ namespace tracer
         }
 
         //!
-        //!
+        //! Data structure for serialising SceneNodeSplat representing Unity
+        //! game objects containing gaussian splat components.
         //!
         [System.Serializable]
         public class SceneNodeSplat : SceneNode
@@ -291,10 +309,9 @@ namespace tracer
             //! The ID for referencing the associated geometry data.
             public int gsId;
             public int shDegree;
-            public int sortMode;
 
-            // base: SceneNode(112) + gsId(4) + shDegree(4) + sortMode(4) = 124 Bytes
-            public override int FileStructureSize => 124;
+            // base: SceneNode(112) + gsId(4) + shDegree(4)
+            public override int FileStructureSize => 120;
 
             public override void Populate(BinaryReader reader)
             {
@@ -302,7 +319,6 @@ namespace tracer
 
                 gsId = reader.ReadInt32();
                 shDegree = reader.ReadInt32();
-                sortMode = reader.ReadInt32();
             }
 
             public override void Serialize(BinaryWriter writer)
@@ -311,7 +327,6 @@ namespace tracer
 
                 writer.Write(gsId);
                 writer.Write(shDegree);
-                writer.Write(sortMode);
             }
         }
 
@@ -413,6 +428,59 @@ namespace tracer
         }
 
         //!
+        //! Data structure for serialising SceneNodes representing spatial comment pins
+        //! containing a resolved status and a dynamically sized UTF-8 JSON comment history.
+        //!
+        [System.Serializable]
+        public class SceneNodeComment : SceneNode
+        {
+            //! Flag that determines whether the comment thread is marked as resolved.
+            public bool isResolved;
+            //! The serialized JSON string containing the comment history.
+            public string commentsJson;
+
+            //! Helper property calculating the exact UTF-8 byte length of the JSON string.
+            private int CommentByteCount => string.IsNullOrEmpty(commentsJson) ? 0 : Encoding.UTF8.GetByteCount(commentsJson);
+
+            // Base(112) + isResolved(4) + byteCount(4) + commentsJson(1 * byteCount)
+            public override int FileStructureSize => 120 + CommentByteCount;
+
+            public override void Populate(BinaryReader reader)
+            {
+                base.Populate(reader); // Reads first 112 bytes
+                isResolved = reader.ReadInt32() != 0; // Legacy Mono 4-byte boolean
+
+                int byteCount = reader.ReadInt32();
+                if (byteCount > 0)
+                {
+                    byte[] jsonBytes = reader.ReadBytes(byteCount);
+                    commentsJson = Encoding.UTF8.GetString(jsonBytes);
+                }
+                else
+                {
+                    commentsJson = string.Empty;
+                }
+            }
+
+            public override void Serialize(BinaryWriter writer)
+            {
+                base.Serialize(writer); // Writes 112 bytes base
+                writer.Write(isResolved ? 1 : 0); // Legacy Mono 4-byte boolean
+
+                if (!string.IsNullOrEmpty(commentsJson))
+                {
+                    byte[] jsonBytes = Encoding.UTF8.GetBytes(commentsJson);
+                    writer.Write(jsonBytes.Length);
+                    writer.Write(jsonBytes);
+                }
+                else
+                {
+                    writer.Write(0);
+                }
+            }
+        }
+
+        //!
         //! Data structure for serialising the TRACER header,
         //! containing scene relevant informations.
         //!
@@ -477,6 +545,8 @@ namespace tracer
             public float[] boneWeights;
             //! The array of ints storing the bone indices.
             public int[] boneIndices;
+            //! The array of ints storing the index count for each submesh.
+            public int[] subMeshIndexCounts;
         };
 
         //!
@@ -504,33 +574,21 @@ namespace tracer
         };
 
         //!
-        //! GS
+        //! TRACER structure used to hold Gaussian Splat Data.
+        //! This sructure is used for saving to disk or sending via network.
         //!
         public class GaussianSpaltPackage
         {
-            public int version;
+            public int version;              // 101 = compressed GPU-ready format
             public int count;
-            public int shNcount;
-            public int shNbands;
-            public int meansLSize;
-            public int meansUSize;
-            public int scalesSize;
-            public int quatsSize;
-            public int sh0Size;
-            public int shNcentroidsSize;
-            public int shNlablesSize;
-            public float[] min; // 3x
-            public float[] max; // 3x
-            public float[] scalesCodebook; // 256x
-            public float[] sh0Codebook; // 256x
-            public float[] shNcodebook; // 256x
-            public byte[] c_meansL;
-            public byte[] c_meansU;
-            public byte[] c_scales;
-            public byte[] c_quats;
-            public byte[] c_sh0;
-            public byte[] c_shNcentroids;
-            public byte[] c_shNlables;
+            public int shBands;
+            public int shCentroidCount;
+            public Vector3 boundsCenter;
+            public Vector3 boundsExtents;
+
+            public byte[] compressedSplats;    // LZ4 + byte-transposed (count * 16 bytes uncompressed)
+            public byte[] compressedSHLabels;  // LZ4 compressed uint16[] (count * 2 bytes uncompressed) or empty
+            public byte[] compressedCentroids; // LZ4 compressed float4[] (shCentroidCount * 16 bytes uncompressed) or empty
         }
 
         //!

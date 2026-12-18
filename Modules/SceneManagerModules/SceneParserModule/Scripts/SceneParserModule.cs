@@ -32,13 +32,14 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading.Tasks;
 using Unity.Burst;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
 using Unity.Jobs;
 using Unity.Mathematics;
+using UnityEditor;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace tracer
 {
@@ -47,18 +48,6 @@ namespace tracer
     //!
     public class SceneParserModule : SceneManagerModule
     {
-#if (UNITY_IOS || UNITY_WEBGL) && !UNITY_EDITOR
-private const string WEBP_DLL = "__Internal";
-#else
-        private const string WEBP_DLL = "webp";
-#endif
-
-        [DllImport(WEBP_DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern UIntPtr WebPEncodeLosslessRGBA(IntPtr rgba, int width, int height, int stride, out IntPtr output);
-
-        [DllImport(WEBP_DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern void WebPFree(IntPtr ptr);
-
         //!
         //! The scenes root transform.
         //!
@@ -177,6 +166,16 @@ private const string WEBP_DLL = "__Internal";
                         {
                             sceneObject = SceneObject.Attach(gameObject, networkManager.cID);
                             manager.simpleSceneObjectList.Add((SceneObject)sceneObject);
+                        }
+                }
+                else if (trans.GetComponent<GsplatRenderer>() != null)
+                {
+                    node = ParseGaussianSplat(trans, ref sceneData);
+                    if (gameObject.tag == "editable")
+                        if (core.isServer && !sceneObject)
+                        {
+                            sceneObject = SceneObjectGSplat.Attach(gameObject, networkManager.cID);
+                            manager.simpleSceneObjectList.Add(sceneObject);
                         }
                 }
                 else if (trans.GetComponent<SkinnedMeshRenderer>() != null)
@@ -309,18 +308,52 @@ private const string WEBP_DLL = "__Internal";
         private SceneManager.SceneNode ParseMesh(Transform location, ref SceneManager.SceneDataHandler.SceneData sceneData)
         {
             SceneManager.SceneNodeGeo nodeGeo = new SceneManager.SceneNodeGeo();
-            nodeGeo.color.x = 0f;
-            nodeGeo.color.y = 0f;
-            nodeGeo.color.z = 0f;
-            nodeGeo.color.w = 1f;
+            nodeGeo.color.x = 0f; nodeGeo.color.y = 0f; nodeGeo.color.z = 0f; nodeGeo.color.w = 1f;
             nodeGeo.geoId = processGeometry(location.GetComponent<MeshFilter>().sharedMesh, ref sceneData);
 
-            if (location.GetComponent<Renderer>() != null)
+            Renderer rend = location.GetComponent<Renderer>();
+            if (rend != null && rend.sharedMaterials != null && rend.sharedMaterials.Length > 0)
             {
-                processMaterial(nodeGeo, location.GetComponent<Renderer>().material, ref sceneData);
+                Material[] mats = rend.sharedMaterials;
+                nodeGeo.materialIds = new int[mats.Length];
+                for (int m = 0; m < mats.Length; m++)
+                {
+                    nodeGeo.materialIds[m] = processMaterial(mats[m], ref sceneData);
+                }
+
+                // Fallback node color from primary material if present
+                if (mats[0] != null && mats[0].HasProperty("_Color"))
+                {
+                    Color mainColor = mats[0].color;
+                    nodeGeo.color.x = mainColor.r;
+                    nodeGeo.color.y = mainColor.g;
+                    nodeGeo.color.z = mainColor.b;
+                    nodeGeo.color.w = mainColor.a;
+                }
+            }
+            else
+            {
+                nodeGeo.materialIds = Array.Empty<int>();
             }
 
             return nodeGeo;
+        }
+
+
+        //!
+        //! Function for creating a TRACER gaussian splat node out of an Unity object.
+        //!
+        //! @param location The transform from the Unity gaussian splat object.
+        //! @param sceneData A reference to the structure that will store the serialised scene data. 
+        //! @return Created scene node.
+        //!
+        private SceneManager.SceneNode ParseGaussianSplat(Transform location, ref SceneManager.SceneDataHandler.SceneData sceneData)
+        {
+            GsplatRenderer splatRenderer = location.GetComponent<GsplatRenderer>();
+            SceneManager.SceneNodeSplat nodeSplat = new SceneManager.SceneNodeSplat();
+            nodeSplat.gsId = processGaussianSplats(splatRenderer, ref sceneData);
+            nodeSplat.shDegree = splatRenderer != null ? splatRenderer.SHBands : 0;
+            return nodeSplat;
         }
 
         //!
@@ -350,7 +383,7 @@ private const string WEBP_DLL = "__Internal";
 
             SkinnedMeshRenderer sRenderer = location.GetComponent<SkinnedMeshRenderer>();
 
-            // 1. Farbe zuweisen (Float4)
+            // 1. Assign default fallback color (Float4)
             nodeGeo.color.x = 0f;
             nodeGeo.color.y = 0f;
             nodeGeo.color.z = 0f;
@@ -359,21 +392,19 @@ private const string WEBP_DLL = "__Internal";
             nodeGeo.geoId = processGeometry(sRenderer.sharedMesh, ref sceneData);
             nodeGeo.characterRootID = gameObjectList.IndexOf(location.GetComponentInParent<Animator>().gameObject);
 
-            // 2. Bound Center zuweisen (Float3)
+            // 2. Assign Bound Center (Float3)
             nodeGeo.boundCenter.x = sRenderer.localBounds.center.x;
             nodeGeo.boundCenter.y = sRenderer.localBounds.center.y;
             nodeGeo.boundCenter.z = sRenderer.localBounds.center.z;
 
-            // 3. Bound Extents zuweisen (Float3)
+            // 3. Assign Bound Extents (Float3)
             nodeGeo.boundExtents.x = sRenderer.localBounds.extents.x;
             nodeGeo.boundExtents.y = sRenderer.localBounds.extents.y;
             nodeGeo.boundExtents.z = sRenderer.localBounds.extents.z;
 
             nodeGeo.bindPoseLength = sRenderer.sharedMesh.bindposes.Length;
 
-            // 4. Bind Poses befüllen
-            // Die Zeile "nodeGeo.bindPoses = new float[...]" fällt weg, da Float1584 bereits festen Speicher hat.
-            // Wir begrenzen die Schleife zur Sicherheit auf maximal 99 Poses, um den Puffer der Struktur nicht zu überschreiten.
+            // 4. Populate Bind Poses (clamped to fixed 99-pose buffer capacity)
             int maxPoses = Math.Min(nodeGeo.bindPoseLength, 99);
             for (int i = 0; i < maxPoses; i++)
             {
@@ -396,24 +427,45 @@ private const string WEBP_DLL = "__Internal";
                 nodeGeo.bindPoses[baseIdx + 15] = sRenderer.sharedMesh.bindposes[i].m33;
             }
 
-            // 5. Bone IDs vorinitialisieren (Enumerable.Repeat fällt weg, da Int99 bereits existiert)
+            // 5. Initialize Bone IDs
             for (int i = 0; i < 99; i++)
             {
                 nodeGeo.skinnedMeshBoneIDs[i] = -1;
             }
 
-            // 6. Tatsächliche Bones eintragen
+            // 6. Populate actual Bone IDs
             int maxBones = Math.Min(sRenderer.bones.Length, 99);
             for (int i = 0; i < maxBones; i++)
             {
                 nodeGeo.skinnedMeshBoneIDs[i] = gameObjectList.IndexOf(sRenderer.bones[i].gameObject);
             }
 
-            processMaterial(nodeGeo, sRenderer.material, ref sceneData);
+            // 7. Process all shared materials for multi-material skinned meshes
+            Material[] mats = sRenderer.sharedMaterials;
+            if (mats != null && mats.Length > 0)
+            {
+                nodeGeo.materialIds = new int[mats.Length];
+                for (int m = 0; m < mats.Length; m++)
+                {
+                    nodeGeo.materialIds[m] = processMaterial(mats[m], ref sceneData);
+                }
+
+                if (mats[0] != null && mats[0].HasProperty("_Color"))
+                {
+                    Color mainColor = mats[0].color;
+                    nodeGeo.color.x = mainColor.r;
+                    nodeGeo.color.y = mainColor.g;
+                    nodeGeo.color.z = mainColor.b;
+                    nodeGeo.color.w = mainColor.a;
+                }
+            }
+            else
+            {
+                nodeGeo.materialIds = Array.Empty<int>();
+            }
 
             return nodeGeo;
         }
-
 
         //!
         //! Fills a given list with Unity Game Objects by traversing the scene object tree.
@@ -445,20 +497,25 @@ private const string WEBP_DLL = "__Internal";
         //! @material The Unity material containing the properties to be added.
         //! @param sceneData A reference to the structure that will store the serialised scene data. 
         //!
-        private void processMaterial(SceneManager.SceneNodeGeo node, Material material, ref SceneManager.SceneDataHandler.SceneData sceneData)
+        //!
+        //! Serialises a Unity material into a TRACER Material Package and adds it to the given
+        //! list, if it does not already contain the material. Otherwise returns the reference ID of the
+        //! already existing material.
+        //!
+        //! @param material The Unity material to be serialized.
+        //! @param sceneData A reference to the structure that will store the serialised scene data.
+        //! @return The reference ID for the material, or -1 if invalid.
+        //!
+        private int processMaterial(Material material, ref SceneManager.SceneDataHandler.SceneData sceneData)
         {
             if (material == null || material.shader == null)
-            {
-                node.materialId = -1;
-                return;
-            }
+                return -1;
 
             for (int i = 0; i < sceneData.materialList.Count; i++)
             {
                 if (sceneData.materialList[i].materialID == material.GetInstanceID())
                 {
-                    node.materialId = i;
-                    return; // Stop processing to prevent duplicate material entries in the file
+                    return i; // Stop processing to prevent duplicate material entries in the file
                 }
             }
 
@@ -519,7 +576,6 @@ private const string WEBP_DLL = "__Internal";
                     // Color (4 floats = 16 bytes)
                     case 0:
                         Color color = material.GetColor(shaderPropertyId);
-                        // Cast the 16-byte slice directly into a Color layout and write it instantly
                         MemoryMarshal.Write(propertiesSpan.Slice(dstIdx, 16), ref color);
                         dstIdx += 16;
                         break;
@@ -565,22 +621,13 @@ private const string WEBP_DLL = "__Internal";
                 }
             }
 
-            // Apply main geometry node fallback color if present
-            if (material.HasProperty("_Color"))
-            {
-                Color mainColor = material.color;
-                node.color.x = mainColor.r;
-                node.color.y = mainColor.g;
-                node.color.z = mainColor.b;
-                node.color.w = mainColor.a;
-            }
-
             matPack.type = 0;
             matPack.src = shader.name;
 
             sceneData.materialList.Add(matPack);
-            node.materialId = sceneData.materialList.Count - 1;
+            return sceneData.materialList.Count - 1;
         }
+
 
         //!
         //! Serialises a Unity mesh into a TRACER Object Package and adds it to the given 
@@ -722,319 +769,107 @@ private const string WEBP_DLL = "__Internal";
                 objPack.boneIndices = Array.Empty<int>();
             }
 
+            int subCount = Math.Max(1, mesh.subMeshCount);
+            objPack.subMeshIndexCounts = new int[subCount];
+            for (int s = 0; s < subCount; s++)
+                objPack.subMeshIndexCounts[s] = (int)mesh.GetIndexCount(s);
+
             objPack.mesh = mesh;
             sceneData.objectList.Add(objPack);
 
             return sceneData.objectList.Count - 1;
         }
 
-        [StructLayout(LayoutKind.Sequential, Size = 4)]
-        public struct Rgba32
-        {
-            public byte R, G, B, A;
-            public Rgba32(byte r, byte g, byte b, byte a) { R = r; G = g; B = b; A = a; }
-        }
-
-        private static unsafe byte[] EncodeNativeArrayToLosslessWebP(NativeArray<Rgba32> pixels, int width, int height)
-        {
-            if (!pixels.IsCreated || pixels.Length == 0)
-                return Array.Empty<byte>();
-
-            void* srcPtr = pixels.GetUnsafeReadOnlyPtr();
-            int stride = width * 4;
-
-            UIntPtr encodedSize = WebPEncodeLosslessRGBA((IntPtr)srcPtr, width, height, stride, out IntPtr outputPtr);
-            if (encodedSize == UIntPtr.Zero || outputPtr == IntPtr.Zero)
-                throw new InvalidOperationException("[SplatExporter] Failed to encode lossless WebP stream.");
-
-            try
-            {
-                int size = (int)encodedSize;
-                byte[] managedBytes = new byte[size];
-                Marshal.Copy(outputPtr, managedBytes, 0, size);
-                return managedBytes;
-            }
-            finally
-            {
-                WebPFree(outputPtr);
-            }
-        }
-
-        [BurstCompile(FloatPrecision = FloatPrecision.Standard, FloatMode = FloatMode.Fast)]
-        private struct UnpackSplatsToWebPJob : IJobParallelFor
-        {
-            [ReadOnly] public NativeArray<uint4> PackedSplats;
-
-            public float3 BoundsMin;
-            public float3 BoundsMax;
-
-            [WriteOnly] public NativeArray<Rgba32> MeansLow;
-            [WriteOnly] public NativeArray<Rgba32> MeansHigh;
-            [WriteOnly] public NativeArray<Rgba32> Scales;
-            [WriteOnly] public NativeArray<Rgba32> Quats;
-            [WriteOnly] public NativeArray<Rgba32> Sh0;
-
-            public void Execute(int i)
-            {
-                uint4 word = PackedSplats[i];
-
-                // 1. Base Colors & Alpha (Direct 1:1 mapping with identity SH0 codebook)
-                byte r = (byte)(word.x & 0xFFu);
-                byte g = (byte)((word.x >> 8) & 0xFFu);
-                byte b = (byte)((word.x >> 16) & 0xFFu);
-                byte a = (byte)((word.x >> 24) & 0xFFu);
-                Sh0[i] = new Rgba32 { R = r, G = g, B = b, A = a };
-
-                // 2. Positions: Half-float -> Unity Space -> SOG Right-Handed -> Log-Space -> 16-bit Quantized
-                uint3 halfPos = new uint3(word.y & 0xFFFFu, (word.y >> 16) & 0xFFFFu, word.z & 0xFFFFu);
-                float3 unityPos = math.f16tof32(halfPos);
-                float3 sogPos = new float3(unityPos.x, unityPos.y, -unityPos.z);
-
-                // Forward SOG v2 log-transform: sign(v) * ln(|v| + 1)
-                float3 logPos = math.sign(sogPos) * math.log(math.abs(sogPos) + 1.0f);
-                float3 extent = math.max(BoundsMax - BoundsMin, new float3(1e-6f));
-                float3 normPos = math.clamp((logPos - BoundsMin) / extent, 0.0f, 1.0f);
-
-                uint3 qPos = (uint3)math.round(normPos * 65535.0f);
-                MeansLow[i] = new Rgba32 { R = (byte)(qPos.x & 0xFFu), G = (byte)(qPos.y & 0xFFu), B = (byte)(qPos.z & 0xFFu), A = 255 };
-                MeansHigh[i] = new Rgba32 { R = (byte)((qPos.x >> 8) & 0xFFu), G = (byte)((qPos.y >> 8) & 0xFFu), B = (byte)((qPos.z >> 8) & 0xFFu), A = 255 };
-
-                // 3. Scales (Direct 1:1 mapping with linear log-scale codebook)
-                byte sx = (byte)(word.w & 0xFFu);
-                byte sy = (byte)((word.w >> 8) & 0xFFu);
-                byte sz = (byte)((word.w >> 16) & 0xFFu);
-                Scales[i] = new Rgba32 { R = sx, G = sy, B = sz, A = 255 };
-
-                // 4. Quaternions: Decode WXYZ -> Undo Z-flip -> Re-encode SOG v2 Smallest-Three
-                float qR = ((word.z >> 16) & 0xFFu) / 255.0f;
-                float qG = ((word.z >> 24) & 0xFFu) / 255.0f;
-                float qB = ((word.w >> 24) & 0x3Fu) / 63.0f;
-                uint mode = (word.w >> 30) & 0x03u;
-
-                const float invSqrt2 = 0.70710678118f;
-                float qa = (qR * 2.0f - 1.0f) * invSqrt2;
-                float qb = (qG * 2.0f - 1.0f) * invSqrt2;
-                float qc = (qB * 2.0f - 1.0f) * invSqrt2;
-                float qd = math.sqrt(math.max(0.0f, 1.0f - (qa * qa + qb * qb + qc * qc)));
-
-                float qw, qx, qy, qz;
-                if (mode == 0u) { qw = qd; qx = qa; qy = qb; qz = qc; }
-                else if (mode == 1u) { qw = qa; qx = qd; qy = qb; qz = qc; }
-                else if (mode == 2u) { qw = qa; qx = qb; qy = qd; qz = qc; }
-                else { qw = qa; qx = qb; qy = qc; qz = qd; }
-
-                // Undo Unity Z-mirror conjugation (-qx, -qy, qz -> native qx, qy, qz)
-                qx = -qx;
-                qy = -qy;
-
-                // Find largest absolute component in native SOG (w, x, y, z) order
-                float4 nativeQ = new float4(qw, qx, qy, qz);
-                float4 absQ = math.abs(nativeQ);
-
-                uint outMode = 0u;
-                float maxVal = absQ.x;
-                if (absQ.y > maxVal) { maxVal = absQ.y; outMode = 1u; }
-                if (absQ.z > maxVal) { maxVal = absQ.z; outMode = 2u; }
-                if (absQ.w > maxVal) { maxVal = absQ.w; outMode = 3u; }
-
-                // Ensure omitted largest component is positive (q == -q)
-                float signFlip = (nativeQ[(int)outMode] < 0.0f) ? -1.0f : 1.0f;
-                nativeQ *= signFlip;
-
-                float c0, c1, c2;
-                if (outMode == 0u) { c0 = nativeQ.y; c1 = nativeQ.z; c2 = nativeQ.w; }
-                else if (outMode == 1u) { c0 = nativeQ.x; c1 = nativeQ.z; c2 = nativeQ.w; }
-                else if (outMode == 2u) { c0 = nativeQ.x; c1 = nativeQ.y; c2 = nativeQ.w; }
-                else { c0 = nativeQ.x; c1 = nativeQ.y; c2 = nativeQ.z; }
-
-                const float sqrt2 = 1.41421356237f;
-                byte outR = (byte)math.clamp(math.round((c0 * sqrt2 * 0.5f + 0.5f) * 255.0f), 0.0f, 255.0f);
-                byte outG = (byte)math.clamp(math.round((c1 * sqrt2 * 0.5f + 0.5f) * 255.0f), 0.0f, 255.0f);
-                byte outB = (byte)math.clamp(math.round((c2 * sqrt2 * 0.5f + 0.5f) * 255.0f), 0.0f, 255.0f);
-                byte outA = (byte)(252u + outMode);
-
-                Quats[i] = new Rgba32 { R = outR, G = outG, B = outB, A = outA };
-            }
-        }
-
+        //!
+        //! Serialises a GsplatRenderer component into a compressed TRACER GaussianSpaltPackage and adds it to the scene data.
+        //!
+        //! @param splatRenderer The GsplatRenderer component to be serialised.
+        //! @param sceneData A reference to the structure that will store the serialised scene data.
+        //! @return The reference ID for the gaussian splat package, or -1 if invalid.
+        //!
         private int processGaussianSplats(GsplatRenderer splatRenderer, ref SceneManager.SceneDataHandler.SceneData sceneData)
         {
-            if (splatRenderer == null || splatRenderer.GpuResource == null || splatRenderer.GpuResource.SplatCount == 0)
+            if (splatRenderer == null)
+                return -1;
+
+            if (sceneData.gaussianSpaltList == null)
+                sceneData.gaussianSpaltList = new List<SceneManager.GaussianSpaltPackage>();
+
+#if UNITY_EDITOR
+            if (splatRenderer.EditorSplatAsset != null)
+            {
+                GsplatEditorAsset ed = splatRenderer.EditorSplatAsset;
+                SceneManager.GaussianSpaltPackage edPack = new SceneManager.GaussianSpaltPackage
+                {
+                    version = 101,
+                    count = ed.count,
+                    shBands = ed.shBands,
+                    shCentroidCount = ed.shCentroidCount,
+                    boundsCenter = ed.boundsCenter,
+                    boundsExtents = ed.boundsExtents,
+                    compressedSplats = ed.compressedSplats,
+                    compressedSHLabels = ed.compressedSHLabels,
+                    compressedCentroids = ed.compressedCentroids
+                };
+                sceneData.gaussianSpaltList.Add(edPack);
+                return sceneData.gaussianSpaltList.Count - 1;
+            }
+#endif
+            if (splatRenderer.GpuResource == null || splatRenderer.GpuResource.SplatCount == 0)
                 return -1;
 
             GsplatRenderer.RenderResource gpuRes = splatRenderer.GpuResource;
+            int count = (int)gpuRes.SplatCount;
+            int shBands = splatRenderer.SHBands;
+            bool hasSH = shBands > 0 && gpuRes.ScaleBuffer != null && gpuRes.SHCentroidsBuffer != null;
 
-            SceneManager.GaussianSpaltPackage gsPack = new SceneManager.GaussianSpaltPackage();
-            gsPack.version = 2;
-            gsPack.count = (int)gpuRes.SplatCount;
-            gsPack.shNbands = splatRenderer.SHBands;
-
-            const float lnScaleMin = -12.0f;
-            const float lnScaleMax = 9.0f;
-            const float lnScaleStep = (lnScaleMax - lnScaleMin) / 254.0f;
-            const float SH_C0 = 0.28209479177387814f;
-
-            // --- TEXTURE DIMENSIONS & BOUNDS ---
-            int texWidth = Mathf.CeilToInt(Mathf.Sqrt(gsPack.count));
-            texWidth = ((texWidth + 63) / 64) * 64;
-            int texHeight = (gsPack.count + texWidth - 1) / texWidth;
-            int totalPixels = texWidth * texHeight;
-
-            Bounds b = gpuRes.Bounds;
-            float3 sogMin = new float3(b.min.x, b.min.y, -b.max.z);
-            float3 sogMax = new float3(b.max.x, b.max.y, -b.min.z);
-
-            float3 logMin = math.sign(sogMin) * math.log(math.abs(sogMin) + 1.0f);
-            float3 logMax = math.sign(sogMax) * math.log(math.abs(sogMax) + 1.0f);
-
-            gsPack.min = new float[] { logMin.x, logMin.y, logMin.z };
-            gsPack.max = new float[] { logMax.x, logMax.y, logMax.z };
-
-            // --- CODEBOOKS RECONSTRUCTION ---
-            gsPack.scalesCodebook = new float[256];
-            gsPack.sh0Codebook = new float[256];
-            gsPack.scalesCodebook[0] = -30.0f;
-
-            for (int k = 0; k < 256; k++)
+            SceneManager.GaussianSpaltPackage gsPack = new SceneManager.GaussianSpaltPackage
             {
-                if (k > 0) gsPack.scalesCodebook[k] = lnScaleMin + (k - 1) * lnScaleStep;
-                gsPack.sh0Codebook[k] = ((k / 255.0f) - 0.5f) / SH_C0;
-            }
+                version = 101,
+                count = count,
+                shBands = hasSH ? shBands : 0,
+                shCentroidCount = hasSH ? gpuRes.SHCentroidsBuffer.count : 0,
+                boundsCenter = gpuRes.Bounds.center,
+                boundsExtents = gpuRes.Bounds.extents
+            };
 
-            // --- PRIMARY ATTRIBUTES GPU READBACK & UNPACKING ---
-            using (NativeArray<uint4> packedSplats = new NativeArray<uint4>(gsPack.count, Allocator.TempJob, NativeArrayOptions.UninitializedMemory))
-            using (NativeArray<Rgba32> meansLow = new NativeArray<Rgba32>(totalPixels, Allocator.TempJob, NativeArrayOptions.ClearMemory))
-            using (NativeArray<Rgba32> meansHigh = new NativeArray<Rgba32>(totalPixels, Allocator.TempJob, NativeArrayOptions.ClearMemory))
-            using (NativeArray<Rgba32> scales = new NativeArray<Rgba32>(totalPixels, Allocator.TempJob, NativeArrayOptions.ClearMemory))
-            using (NativeArray<Rgba32> quats = new NativeArray<Rgba32>(totalPixels, Allocator.TempJob, NativeArrayOptions.ClearMemory))
-            using (NativeArray<Rgba32> sh0 = new NativeArray<Rgba32>(totalPixels, Allocator.TempJob, NativeArrayOptions.ClearMemory))
+            // Read back packed uint4 splats from VRAM and compress on demand (zero persistent RAM overhead)
+            uint4[] rawSplats = new uint4[count];
+            gpuRes.PositionBuffer.GetData(rawSplats);
+            ReadOnlySpan<byte> rawSplatBytes = MemoryMarshal.AsBytes((ReadOnlySpan<uint4>)rawSplats);
+            gsPack.compressedSplats = GsplatCompression.CompressSplats(rawSplatBytes, count);
+
+            if (hasSH)
             {
-                //gpuRes.PositionBuffer.GetData(packedSplats); [SEIM]
+                uint[] rawLabels32 = new uint[count];
+                gpuRes.ScaleBuffer.GetData(rawLabels32);
 
-                var unpackJob = new UnpackSplatsToWebPJob
-                {
-                    PackedSplats = packedSplats,
-                    BoundsMin = logMin,
-                    BoundsMax = logMax,
-                    MeansLow = meansLow,
-                    MeansHigh = meansHigh,
-                    Scales = scales,
-                    Quats = quats,
-                    Sh0 = sh0
-                };
-                unpackJob.Schedule(gsPack.count, 4096).Complete();
+                byte[] rawLabels16 = new byte[count * sizeof(ushort)];
+                Span<ushort> labels16Span = MemoryMarshal.Cast<byte, ushort>(rawLabels16);
+                for (int i = 0; i < count; i++)
+                    labels16Span[i] = (ushort)(rawLabels32[i] & 0xFFFFu);
 
-#if UNITY_WEBGL && !UNITY_EDITOR
-        gsPack.c_meansL = EncodeNativeArrayToLosslessWebP(meansLow, texWidth, texHeight);
-        gsPack.c_meansU = EncodeNativeArrayToLosslessWebP(meansHigh, texWidth, texHeight);
-        gsPack.c_scales = EncodeNativeArrayToLosslessWebP(scales, texWidth, texHeight);
-        gsPack.c_quats  = EncodeNativeArrayToLosslessWebP(quats, texWidth, texHeight);
-        gsPack.c_sh0    = EncodeNativeArrayToLosslessWebP(sh0, texWidth, texHeight);
-#else
-                byte[] bMeansL = null, bMeansU = null, bScales = null, bQuats = null, bSh0 = null;
-                Parallel.Invoke(
-                    () => bMeansL = EncodeNativeArrayToLosslessWebP(meansLow, texWidth, texHeight),
-                    () => bMeansU = EncodeNativeArrayToLosslessWebP(meansHigh, texWidth, texHeight),
-                    () => bScales = EncodeNativeArrayToLosslessWebP(scales, texWidth, texHeight),
-                    () => bQuats = EncodeNativeArrayToLosslessWebP(quats, texWidth, texHeight),
-                    () => bSh0 = EncodeNativeArrayToLosslessWebP(sh0, texWidth, texHeight)
-                );
-                gsPack.c_meansL = bMeansL;
-                gsPack.c_meansU = bMeansU;
-                gsPack.c_scales = bScales;
-                gsPack.c_quats = bQuats;
-                gsPack.c_sh0 = bSh0;
-#endif
-            }
+                gsPack.compressedSHLabels = GsplatCompression.CompressBytes(rawLabels16);
 
-            // Set exact byte sizes for primary streams
-            gsPack.meansLSize = gsPack.c_meansL.Length;
-            gsPack.meansUSize = gsPack.c_meansU.Length;
-            gsPack.scalesSize = gsPack.c_scales.Length;
-            gsPack.quatsSize = gsPack.c_quats.Length;
-            gsPack.sh0Size = gsPack.c_sh0.Length;
-
-            // --- HIGHER SPHERICAL HARMONICS (BANDS 1-3) ---
-            if (gsPack.shNbands > 0 && gpuRes.ScaleBuffer != null && gpuRes.SHCentroidsBuffer != null)
-            {
-                int coeffsPerSplat = (gsPack.shNbands == 1) ? 3 : (gsPack.shNbands == 2) ? 8 : 15;
-                int totalCentroidFloats = gpuRes.SHCentroidsBuffer.count;
-                gsPack.shNcount = totalCentroidFloats / coeffsPerSplat;
-
-                int centW = 64 * coeffsPerSplat;
-                int centH = (gsPack.shNcount + 63) / 64;
-
-                uint[] rawLabels = new uint[gsPack.count];
-                float4[] rawCentroids = new float4[totalCentroidFloats];
-
-                gpuRes.ScaleBuffer.GetData(rawLabels);
+                float4[] rawCentroids = new float4[gsPack.shCentroidCount];
                 gpuRes.SHCentroidsBuffer.GetData(rawCentroids);
+                byte[] lz4Centroids = GsplatCompression.CompressBytes(MemoryMarshal.AsBytes((ReadOnlySpan<float4>)rawCentroids));
 
-                NativeArray<Rgba32> centPixels = new NativeArray<Rgba32>(centW * centH, Allocator.TempJob, NativeArrayOptions.ClearMemory);
-                NativeArray<Rgba32> labelPixels = new NativeArray<Rgba32>(totalPixels, Allocator.TempJob, NativeArrayOptions.ClearMemory);
-
-                try
-                {
-                    float shMin = float.MaxValue;
-                    float shMax = float.MinValue;
-                    for (int c = 0; c < totalCentroidFloats; c++)
-                    {
-                        float3 v = rawCentroids[c].xyz;
-                        shMin = Mathf.Min(shMin, Mathf.Min(v.x, Mathf.Min(v.y, v.z)));
-                        shMax = Mathf.Max(shMax, Mathf.Max(v.x, Mathf.Max(v.y, v.z)));
-                    }
-                    if (shMax <= shMin) shMax = shMin + 1e-5f;
-
-                    gsPack.shNcodebook = new float[256];
-                    float shStep = (shMax - shMin) / 255.0f;
-                    for (int k = 0; k < 256; k++) gsPack.shNcodebook[k] = shMin + k * shStep;
-
-                    float[] shRubSigns = { 1f, -1f, 1f, 1f, -1f, 1f, -1f, 1f, 1f, -1f, 1f, -1f, 1f, -1f, 1f };
-                    for (int cluster = 0; cluster < gsPack.shNcount; cluster++)
-                    {
-                        int py = cluster / 64;
-                        int px = cluster % 64;
-                        for (int k = 0; k < coeffsPerSplat; k++)
-                        {
-                            float3 val = rawCentroids[cluster * coeffsPerSplat + k].xyz * shRubSigns[k];
-                            byte cr = (byte)Mathf.Clamp(Mathf.RoundToInt((val.x - shMin) / shStep), 0, 255);
-                            byte cg = (byte)Mathf.Clamp(Mathf.RoundToInt((val.y - shMin) / shStep), 0, 255);
-                            byte cb = (byte)Mathf.Clamp(Mathf.RoundToInt((val.z - shMin) / shStep), 0, 255);
-                            centPixels[py * centW + (px * coeffsPerSplat + k)] = new Rgba32(cr, cg, cb, 255);
-                        }
-                    }
-
-                    for (int i = 0; i < gsPack.count; i++)
-                    {
-                        uint lbl = rawLabels[i];
-                        labelPixels[i] = new Rgba32((byte)(lbl & 0xFFu), (byte)((lbl >> 8) & 0xFFu), 0, 255);
-                    }
-
-                    gsPack.c_shNcentroids = EncodeNativeArrayToLosslessWebP(centPixels, centW, centH);
-                    gsPack.c_shNlables = EncodeNativeArrayToLosslessWebP(labelPixels, texWidth, texHeight);
-                    gsPack.shNcentroidsSize = gsPack.c_shNcentroids.Length;
-                    gsPack.shNlablesSize = gsPack.c_shNlables.Length;
-                }
-                finally
-                {
-                    if (centPixels.IsCreated) centPixels.Dispose();
-                    if (labelPixels.IsCreated) labelPixels.Dispose();
-                }
+                // Prefix with 0xFF marker to distinguish raw LZ4 float4 centroids from 1025-byte SOG codebook format
+                gsPack.compressedCentroids = new byte[1 + lz4Centroids.Length];
+                gsPack.compressedCentroids[0] = 0xFF;
+                Buffer.BlockCopy(lz4Centroids, 0, gsPack.compressedCentroids, 1, lz4Centroids.Length);
             }
             else
             {
-                gsPack.shNcount = 0;
-                gsPack.shNcodebook = Array.Empty<float>();
-                gsPack.c_shNcentroids = Array.Empty<byte>();
-                gsPack.c_shNlables = Array.Empty<byte>();
-                gsPack.shNcentroidsSize = 0;
-                gsPack.shNlablesSize = 0;
+                gsPack.compressedSHLabels = Array.Empty<byte>();
+                gsPack.compressedCentroids = Array.Empty<byte>();
             }
 
             sceneData.gaussianSpaltList.Add(gsPack);
-
             return sceneData.gaussianSpaltList.Count - 1;
         }
+
 
         //!
         //! Serialises a Unity texture into a TRACER Texture Package and adds it to the given 
@@ -1045,11 +880,19 @@ private const string WEBP_DLL = "__Internal";
         //! @textureList The list to add the serialised texture to.
         //! @return The reference ID for texture. 
         //!
+        //!
+        //! Serialises a Unity texture into a TRACER Texture Package and adds it to the given
+        //! list, if it does not already contain the texture. Otherwise returns the reference ID of the
+        //! already existing texture.
+        //!
+        //! @param texture The texture to be serialized.
+        //! @param textureList The list to add the serialised texture to.
+        //! @return The reference ID for texture.
+        //!
         private int processTexture(Texture2D texture, ref List<SceneManager.TexturePackage> textureList)
         {
             if (texture == null) return -1;
 
-            // Prüfen, ob diese Textur-Instanz bereits verarbeitet wurde
             for (int i = 0; i < textureList.Count; i++)
             {
                 if (textureList[i].texture == texture)
@@ -1068,48 +911,63 @@ private const string WEBP_DLL = "__Internal";
             {
                 if (texture.isReadable)
                 {
-                    // Direkter, schneller CPU-Zugriff (Zero-Allocation via NativeArray)
-                    NativeArray<byte> nativeData = texture.GetRawTextureData<byte>();
-                    texPack.colorMapDataSize = nativeData.Length;
-
-                    if (texPack.colorMapDataSize > 0)
-                    {
-                        texPack.colorMapData = new byte[texPack.colorMapDataSize];
-                        nativeData.AsReadOnlySpan().CopyTo(texPack.colorMapData);
-                    }
-                    else
-                    {
-                        texPack.colorMapData = Array.Empty<byte>();
-                    }
+                    texPack.colorMapData = texture.GetRawTextureData();
+                    texPack.colorMapDataSize = texPack.colorMapData.Length;
                 }
                 else
                 {
-                    // GPU-Readback-Pfad für Texturen mit makeNoLongerReadable = true
-                    RenderTexture tempRT = RenderTexture.GetTemporary(texture.width, texture.height, 0, RenderTextureFormat.ARGB32);
-                    Graphics.Blit(texture, tempRT);
+                    bool extractedCompressed = false;
 
-                    RenderTexture previousActive = RenderTexture.active;
-                    RenderTexture.active = tempRT;
+#if UNITY_EDITOR
+                    string assetPath = AssetDatabase.GetAssetPath(texture);
+                    if (!string.IsNullOrEmpty(assetPath) && AssetImporter.GetAtPath(assetPath) is TextureImporter texImporter)
+                    {
+                        bool prevReadable = texImporter.isReadable;
+                        try
+                        {
+                            texImporter.isReadable = true;
+                            texImporter.SaveAndReimport();
 
-                    Texture2D readableTex = new Texture2D(texture.width, texture.height, TextureFormat.RGBA32, false);
-                    readableTex.ReadPixels(new Rect(0, 0, tempRT.width, tempRT.height), 0, 0);
-                    // Kein readableTex.Apply() nötig! ReadPixels füllt bereits den CPU-Buffer für GetRawTextureData.
+                            texPack.colorMapData = texture.GetRawTextureData();
+                            texPack.colorMapDataSize = texPack.colorMapData.Length;
+                            extractedCompressed = true;
+                        }
+                        finally
+                        {
+                            if (texImporter.isReadable != prevReadable)
+                            {
+                                texImporter.isReadable = prevReadable;
+                                texImporter.SaveAndReimport();
+                            }
+                        }
+                    }
+#endif
 
-                    // WICHTIG: Format im Paket aktualisieren, da die Daten jetzt unkomprimiertes RGBA32 sind
-                    texPack.format = TextureFormat.RGBA32;
+                    if (!extractedCompressed)
+                    {
+                        // Runtime fallback for non-readable textures outside the Editor
+                        RenderTexture tempRT = RenderTexture.GetTemporary(texture.width, texture.height, 0, RenderTextureFormat.ARGB32);
+                        Graphics.Blit(texture, tempRT);
 
-                    NativeArray<byte> fallbackNativeData = readableTex.GetRawTextureData<byte>();
-                    texPack.colorMapDataSize = fallbackNativeData.Length;
-                    texPack.colorMapData = new byte[texPack.colorMapDataSize];
-                    fallbackNativeData.AsReadOnlySpan().CopyTo(texPack.colorMapData);
+                        RenderTexture previousActive = RenderTexture.active;
+                        RenderTexture.active = tempRT;
 
-                    // Temporäre Ressourcen sofort wieder freigeben
-                    RenderTexture.active = previousActive;
-                    RenderTexture.ReleaseTemporary(tempRT);
-                    UnityEngine.Object.DestroyImmediate(readableTex);
+                        Texture2D readableTex = new Texture2D(texture.width, texture.height, TextureFormat.RGBA32, false);
+                        readableTex.ReadPixels(new Rect(0, 0, tempRT.width, tempRT.height), 0, 0);
+
+                        texPack.format = TextureFormat.RGBA32;
+                        NativeArray<byte> fallbackData = readableTex.GetRawTextureData<byte>();
+                        texPack.colorMapDataSize = fallbackData.Length;
+                        texPack.colorMapData = new byte[texPack.colorMapDataSize];
+                        fallbackData.AsReadOnlySpan().CopyTo(texPack.colorMapData);
+
+                        RenderTexture.active = previousActive;
+                        RenderTexture.ReleaseTemporary(tempRT);
+                        UnityEngine.Object.DestroyImmediate(readableTex);
+                    }
                 }
             }
-            catch (System.Exception e)
+            catch (Exception e)
             {
                 Helpers.Log($"Failed to extract texture payload for '{texture.name}': {e.Message}", Helpers.logMsgType.ERROR);
                 texPack.colorMapData = Array.Empty<byte>();

@@ -6,7 +6,8 @@
         "UnityEngine.UI",
         "Unity.TextMeshPro",
         "HelperAssembly",
-        "Unity.Mathematics"
+        "Unity.Mathematics",
+        "Unity.Burst"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],

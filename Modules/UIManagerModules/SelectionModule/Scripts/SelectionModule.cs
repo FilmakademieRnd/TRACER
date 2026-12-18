@@ -115,7 +115,7 @@ namespace tracer{
 
             if (sceneObject != null)
             {
-                Debug.Log(sceneObject.name);
+                //Debug.Log(sceneObject.name);
                 
                 if(manager.isThisOurSelectedObject(sceneObject))
                     return;

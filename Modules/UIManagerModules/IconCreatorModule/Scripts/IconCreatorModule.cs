@@ -99,7 +99,6 @@ namespace tracer{
 
             manager.settings.roles.hasChanged += recreateIcons;
 
-            core.getManager<UIManager>().selectionChanged += SelectionHasChanged;
         }
 
         //! 
@@ -118,7 +117,6 @@ namespace tracer{
 
             manager.settings.roles.hasChanged -= recreateIcons;
 
-            core.getManager<UIManager>().selectionChanged -= SelectionHasChanged;
         }
 
         private void recreateIcons(object sender, int selectedIndex){
@@ -192,9 +190,6 @@ namespace tracer{
                             icon = GameObject.Instantiate(m_Icon, m_IconRoot.transform);
                             icon.GetComponent<IconUpdate>().Init(manager, sceneObject, m_cameraSprite);
                             
-                            //add to other SceneObjectTypes to show as well
-                            icon.AddComponent<HeightOverGround>().Initialize(sceneObject.transform, manager);
-
                             m_lightAndCamSceneObjects.Add(sceneObject);
                         }
                         break;
@@ -222,37 +217,7 @@ namespace tracer{
                 if (sceneObject.GetType().BaseType == typeof(SceneObjectLight)){
                     sceneObject.getParameter<Color>("color").hasChanged -= updateIconColor;
                 }
-                sceneObject.GetComponent<HeightOverGround>()?.DestroyViz();
-                
                 UnityEngine.Object.Destroy(sceneObject._icon);
-            }
-        }
-    
-        //!
-        //! Called every time a scene object has been selected. Could change IconUpdate, Could show HeightOverGround
-        //!
-        //! @param sender The UI manager.
-        //! @param sceneObjects a list of the currently selected objects.
-        //!
-        private void SelectionHasChanged(object sender, List<SceneObject> selectedSOs){
-            //Debug.Log("Icon Creator, SelectionHasChanged: "+selectedSOs.Count);
-            //Debug.Log("we have m_lightAndCamSceneObjects: "+m_lightAndCamSceneObjects.Count);
-            //do the below via dict for performance reasons
-            foreach(SceneObject lightOrCamSO in m_lightAndCamSceneObjects) {
-                if (!selectedSOs.Contains(lightOrCamSO)) {
-                    //Debug.Log("Hide HOG? At "+lightOrCamSO.gameObject.name);
-                    if (lightOrCamSO._icon != null)
-                        lightOrCamSO._icon.GetComponent<HeightOverGround>()?.HideViz();
-                }
-            }
-
-            foreach(SceneObject selectedSO in selectedSOs) {
-                if (m_lightAndCamSceneObjects.Contains(selectedSO)) {
-                    //Debug.Log("Show HOG? At "+selectedSO.gameObject.name);
-                    if (selectedSO._icon != null)
-                        selectedSO._icon.GetComponent<HeightOverGround>()?.ShowViz(true);
-                }
-            
             }
         }
 

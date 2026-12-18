@@ -30,11 +30,9 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using UnityEngine;
-using UnityEngine.InputSystem;
 
 namespace tracer
 {
@@ -757,10 +755,7 @@ namespace tracer
                 if (m_gaussianSplatByteData == null || m_gaussianSplatByteData.Length == 0)
                     return new List<GaussianSpaltPackage>();
 
-                // Konservative Schätzung der Kapazität, um internes Listen-Resizing zu vermeiden
-                int estimatedCapacity = m_gaussianSplatByteData.Length / 4096; // 4KB als grober Richtwert pro Paket
-                List<GaussianSpaltPackage> gaussianSplatList = new List<GaussianSpaltPackage>(Math.Max(4, estimatedCapacity));
-
+                List<GaussianSpaltPackage> gaussianSplatList = new List<GaussianSpaltPackage>(4);
                 ReadOnlySpan<byte> sourceSpan = m_gaussianSplatByteData;
                 int dataIdx = 0;
 
@@ -768,84 +763,42 @@ namespace tracer
                 {
                     GaussianSpaltPackage gsPack = new GaussianSpaltPackage();
 
-                    // 1. Die 11 Integer-Werte via BinaryPrimitives auslesen
-                    gsPack.version = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4));
-                    dataIdx += 4;
-                    gsPack.count = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4));
-                    dataIdx += 4;
-                    gsPack.shNcount = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4));
-                    dataIdx += 4;
-                    gsPack.shNbands = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4));
-                    dataIdx += 4;
-                    gsPack.meansLSize = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4));
-                    dataIdx += 4;
-                    gsPack.meansUSize = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4));
-                    dataIdx += 4;
-                    gsPack.scalesSize = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4));
-                    dataIdx += 4;
-                    gsPack.quatsSize = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4));
-                    dataIdx += 4;
-                    gsPack.sh0Size = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4));
-                    dataIdx += 4;
-                    gsPack.shNcentroidsSize = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4));
-                    dataIdx += 4;
-                    gsPack.shNlablesSize = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4));
-                    dataIdx += 4;
+                    // 1. Read 7 header integers (28 bytes)
+                    gsPack.version = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4)); dataIdx += 4;
+                    gsPack.count = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4)); dataIdx += 4;
+                    gsPack.shBands = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4)); dataIdx += 4;
+                    gsPack.shCentroidCount = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4)); dataIdx += 4;
 
-                    // 2. Float-Arrays (min, max, codebooks) via MemoryMarshal einlesen
-                    // min (3 floats = 12 Bytes)
-                    gsPack.min = new float[3];
-                    MemoryMarshal.Cast<byte, float>(sourceSpan.Slice(dataIdx, 12)).CopyTo(gsPack.min);
-                    dataIdx += 12;
+                    int compSplatsLen = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4)); dataIdx += 4;
+                    int compLabelsLen = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4)); dataIdx += 4;
+                    int compCentroidsLen = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4)); dataIdx += 4;
 
-                    // max (3 floats = 12 Bytes)
-                    gsPack.max = new float[3];
-                    MemoryMarshal.Cast<byte, float>(sourceSpan.Slice(dataIdx, 12)).CopyTo(gsPack.max);
-                    dataIdx += 12;
+                    // 2. Read Unity-space bounds (24 bytes)
+                    ReadOnlySpan<float> boundsFloats = MemoryMarshal.Cast<byte, float>(sourceSpan.Slice(dataIdx, 24));
+                    gsPack.boundsCenter = new Vector3(boundsFloats[0], boundsFloats[1], boundsFloats[2]);
+                    gsPack.boundsExtents = new Vector3(boundsFloats[3], boundsFloats[4], boundsFloats[5]);
+                    dataIdx += 24;
 
-                    // scalesCodebook (256 floats = 1024 Bytes)
-                    gsPack.scalesCodebook = new float[256];
-                    MemoryMarshal.Cast<byte, float>(sourceSpan.Slice(dataIdx, 1024)).CopyTo(gsPack.scalesCodebook);
-                    dataIdx += 1024;
+                    // 3. Copy compressed payloads
+                    gsPack.compressedSplats = new byte[compSplatsLen];
+                    sourceSpan.Slice(dataIdx, compSplatsLen).CopyTo(gsPack.compressedSplats);
+                    dataIdx += compSplatsLen;
 
-                    // sh0Codebook (256 floats = 1024 Bytes)
-                    gsPack.sh0Codebook = new float[256];
-                    MemoryMarshal.Cast<byte, float>(sourceSpan.Slice(dataIdx, 1024)).CopyTo(gsPack.sh0Codebook);
-                    dataIdx += 1024;
+                    if (compLabelsLen > 0)
+                    {
+                        gsPack.compressedSHLabels = new byte[compLabelsLen];
+                        sourceSpan.Slice(dataIdx, compLabelsLen).CopyTo(gsPack.compressedSHLabels);
+                        dataIdx += compLabelsLen;
+                    }
+                    else gsPack.compressedSHLabels = Array.Empty<byte>();
 
-                    // shNcodebook (256 floats = 1024 Bytes)
-                    gsPack.shNcodebook = new float[256];
-                    MemoryMarshal.Cast<byte, float>(sourceSpan.Slice(dataIdx, 1024)).CopyTo(gsPack.shNcodebook);
-                    dataIdx += 1024;
-
-                    // 3. Die Byte-Arrays (Nutzdaten) zurückkopieren
-                    gsPack.c_meansL = new byte[gsPack.meansLSize];
-                    sourceSpan.Slice(dataIdx, gsPack.meansLSize).CopyTo(gsPack.c_meansL);
-                    dataIdx += gsPack.meansLSize;
-
-                    gsPack.c_meansU = new byte[gsPack.meansUSize];
-                    sourceSpan.Slice(dataIdx, gsPack.meansUSize).CopyTo(gsPack.c_meansU);
-                    dataIdx += gsPack.meansUSize;
-
-                    gsPack.c_scales = new byte[gsPack.scalesSize];
-                    sourceSpan.Slice(dataIdx, gsPack.scalesSize).CopyTo(gsPack.c_scales);
-                    dataIdx += gsPack.scalesSize;
-
-                    gsPack.c_quats = new byte[gsPack.quatsSize];
-                    sourceSpan.Slice(dataIdx, gsPack.quatsSize).CopyTo(gsPack.c_quats);
-                    dataIdx += gsPack.quatsSize;
-
-                    gsPack.c_sh0 = new byte[gsPack.sh0Size];
-                    sourceSpan.Slice(dataIdx, gsPack.sh0Size).CopyTo(gsPack.c_sh0);
-                    dataIdx += gsPack.sh0Size;
-
-                    gsPack.c_shNcentroids = new byte[gsPack.shNcentroidsSize];
-                    sourceSpan.Slice(dataIdx, gsPack.shNcentroidsSize).CopyTo(gsPack.c_shNcentroids);
-                    dataIdx += gsPack.shNcentroidsSize;
-
-                    gsPack.c_shNlables = new byte[gsPack.shNlablesSize];
-                    sourceSpan.Slice(dataIdx, gsPack.shNlablesSize).CopyTo(gsPack.c_shNlables);
-                    dataIdx += gsPack.shNlablesSize;
+                    if (compCentroidsLen > 0)
+                    {
+                        gsPack.compressedCentroids = new byte[compCentroidsLen];
+                        sourceSpan.Slice(dataIdx, compCentroidsLen).CopyTo(gsPack.compressedCentroids);
+                        dataIdx += compCentroidsLen;
+                    }
+                    else gsPack.compressedCentroids = Array.Empty<byte>();
 
                     gaussianSplatList.Add(gsPack);
                 }
@@ -1046,9 +999,11 @@ namespace tracer
                     else
                         objPack.vertices = Array.Empty<float>();
 
-                    // Indices
-                    int numIndices = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4));
+                    // Negative index count flags trailing multi-submesh counts (legacy .geo files always have >= 0)
+                    int rawIndices = BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4));
                     dataIdx += 4;
+                    bool hasSubMeshes = rawIndices < 0;
+                    int numIndices = hasSubMeshes ? -rawIndices : rawIndices;
                     objPack.iSize = numIndices;
 
                     if (numIndices > 0)
@@ -1121,6 +1076,15 @@ namespace tracer
                     else
                         objPack.boneIndices = Array.Empty<int>();
 
+                    // Submeshes
+                    int subCount = Math.Max(1, BinaryPrimitives.ReadInt32LittleEndian(sourceSpan.Slice(dataIdx, 4)));
+                    dataIdx += 4;
+
+                    objPack.subMeshIndexCounts = new int[subCount];
+                    int subByteLength = subCount * 4;
+                    MemoryMarshal.Cast<byte, int>(sourceSpan.Slice(dataIdx, subByteLength)).CopyTo(objPack.subMeshIndexCounts);
+                    dataIdx += subByteLength;
+
                     objectList.Add(objPack);
                 }
 
@@ -1183,22 +1147,27 @@ namespace tracer
                     return;
                 }
 
-                // calculate size
+                // Calculate total byte size
                 int totalSize = 0;
                 foreach (var objPack in objectList)
                 {
-                    totalSize += 5 * sizeof(int) +
+                    int subCount = (objPack.subMeshIndexCounts != null && objPack.subMeshIndexCounts.Length > 0)
+                        ? objPack.subMeshIndexCounts.Length
+                        : 1;
+
+                    totalSize += 6 * sizeof(int) +
                                  objPack.vSize * 3 * sizeof(float) +
                                  objPack.iSize * sizeof(int) +
                                  objPack.nSize * 3 * sizeof(float) +
                                  objPack.uvSize * 2 * sizeof(float) +
                                  objPack.bWSize * 4 * sizeof(float) +
-                                 objPack.bWSize * 4 * sizeof(int);
+                                 objPack.bWSize * 4 * sizeof(int) +
+                                 subCount * sizeof(int);
                 }
 
                 m_objectsByteData = new byte[totalSize];
 
-                // span access to target array
+                // Span access to target array
                 Span<byte> targetSpan = m_objectsByteData;
                 int dstIdx = 0;
 
@@ -1254,6 +1223,26 @@ namespace tracer
                     ReadOnlySpan<int> bISpan = objPack.boneIndices;
                     MemoryMarshal.AsBytes(bISpan).CopyTo(targetSpan.Slice(dstIdx, bIBytes));
                     dstIdx += bIBytes;
+
+                    // --- SUBMESHES ---
+                    bool hasSubArray = objPack.subMeshIndexCounts != null && objPack.subMeshIndexCounts.Length > 0;
+                    int subCount = hasSubArray ? objPack.subMeshIndexCounts.Length : 1;
+
+                    BitConverter.TryWriteBytes(targetSpan.Slice(dstIdx, sizeof(int)), subCount);
+                    dstIdx += sizeof(int);
+
+                    if (hasSubArray)
+                    {
+                        int subBytes = subCount * sizeof(int);
+                        ReadOnlySpan<int> subSpan = objPack.subMeshIndexCounts;
+                        MemoryMarshal.AsBytes(subSpan).CopyTo(targetSpan.Slice(dstIdx, subBytes));
+                        dstIdx += subBytes;
+                    }
+                    else
+                    {
+                        BitConverter.TryWriteBytes(targetSpan.Slice(dstIdx, sizeof(int)), objPack.iSize);
+                        dstIdx += sizeof(int);
+                    }
                 }
             }
 
@@ -1366,131 +1355,54 @@ namespace tracer
                     return;
                 }
 
-                // calculate size
                 int totalSize = 0;
-                foreach (var gsPack in gaussianSplatList)
+                for (int i = 0; i < gaussianSplatList.Count; i++)
                 {
-                    totalSize += sizeof(int) * 11 +                  // all TryWriteBytes (11)
-                                 sizeof(float) * 3 +                  // min
-                                 sizeof(float) * 3 +                  // max
-                                 sizeof(float) * 256 +                // scalesCodebook
-                                 sizeof(float) * 256 +                // sh0Codebook
-                                 sizeof(float) * 256 +                // shNcodebook
-                                 gsPack.meansLSize +
-                                 gsPack.meansUSize +
-                                 gsPack.scalesSize +
-                                 gsPack.quatsSize +
-                                 gsPack.sh0Size +
-                                 gsPack.shNcentroidsSize +
-                                 gsPack.shNlablesSize;
+                    GaussianSpaltPackage gsPack = gaussianSplatList[i];
+                    if (gsPack == null) continue;
+
+                    int sLen = gsPack.compressedSplats != null ? gsPack.compressedSplats.Length : 0;
+                    int lLen = gsPack.compressedSHLabels != null ? gsPack.compressedSHLabels.Length : 0;
+                    int cLen = gsPack.compressedCentroids != null ? gsPack.compressedCentroids.Length : 0;
+                    totalSize += (7 * sizeof(int)) + (6 * sizeof(float)) + sLen + lLen + cLen;
                 }
 
                 m_gaussianSplatByteData = new byte[totalSize];
-
                 Span<byte> targetSpan = m_gaussianSplatByteData;
                 int dstIdx = 0;
 
-                foreach (GaussianSpaltPackage gsPack in gaussianSplatList)
+                for (int i = 0; i < gaussianSplatList.Count; i++)
                 {
-                    // --- INTEGERS WRITE (TryWriteBytes) ---
-                    BitConverter.TryWriteBytes(targetSpan.Slice(dstIdx, sizeof(int)), gsPack.count);
-                    dstIdx += sizeof(int);
+                    GaussianSpaltPackage gsPack = gaussianSplatList[i];
+                    if (gsPack == null) continue;
 
-                    BitConverter.TryWriteBytes(targetSpan.Slice(dstIdx, sizeof(int)), gsPack.shNcount);
-                    dstIdx += sizeof(int);
+                    int sLen = gsPack.compressedSplats != null ? gsPack.compressedSplats.Length : 0;
+                    int lLen = gsPack.compressedSHLabels != null ? gsPack.compressedSHLabels.Length : 0;
+                    int cLen = gsPack.compressedCentroids != null ? gsPack.compressedCentroids.Length : 0;
 
-                    BitConverter.TryWriteBytes(targetSpan.Slice(dstIdx, sizeof(int)), gsPack.shNbands);
-                    dstIdx += sizeof(int);
+                    // 1. Write 7 header integers (28 bytes)
+                    BinaryPrimitives.WriteInt32LittleEndian(targetSpan.Slice(dstIdx, 4), gsPack.version > 0 ? gsPack.version : 101); dstIdx += 4;
+                    BinaryPrimitives.WriteInt32LittleEndian(targetSpan.Slice(dstIdx, 4), gsPack.count); dstIdx += 4;
+                    BinaryPrimitives.WriteInt32LittleEndian(targetSpan.Slice(dstIdx, 4), gsPack.shBands); dstIdx += 4;
+                    BinaryPrimitives.WriteInt32LittleEndian(targetSpan.Slice(dstIdx, 4), gsPack.shCentroidCount); dstIdx += 4;
+                    BinaryPrimitives.WriteInt32LittleEndian(targetSpan.Slice(dstIdx, 4), sLen); dstIdx += 4;
+                    BinaryPrimitives.WriteInt32LittleEndian(targetSpan.Slice(dstIdx, 4), lLen); dstIdx += 4;
+                    BinaryPrimitives.WriteInt32LittleEndian(targetSpan.Slice(dstIdx, 4), cLen); dstIdx += 4;
 
-                    BitConverter.TryWriteBytes(targetSpan.Slice(dstIdx, sizeof(int)), gsPack.meansLSize);
-                    dstIdx += sizeof(int);
+                    // 2. Write Unity-space bounds (24 bytes)
+                    Span<float> boundsFloats = MemoryMarshal.Cast<byte, float>(targetSpan.Slice(dstIdx, 24));
+                    boundsFloats[0] = gsPack.boundsCenter.x;
+                    boundsFloats[1] = gsPack.boundsCenter.y;
+                    boundsFloats[2] = gsPack.boundsCenter.z;
+                    boundsFloats[3] = gsPack.boundsExtents.x;
+                    boundsFloats[4] = gsPack.boundsExtents.y;
+                    boundsFloats[5] = gsPack.boundsExtents.z;
+                    dstIdx += 24;
 
-                    BitConverter.TryWriteBytes(targetSpan.Slice(dstIdx, sizeof(int)), gsPack.meansUSize);
-                    dstIdx += sizeof(int);
-
-                    BitConverter.TryWriteBytes(targetSpan.Slice(dstIdx, sizeof(int)), gsPack.scalesSize);
-                    dstIdx += sizeof(int);
-
-                    BitConverter.TryWriteBytes(targetSpan.Slice(dstIdx, sizeof(int)), gsPack.quatsSize);
-                    dstIdx += sizeof(int);
-
-                    BitConverter.TryWriteBytes(targetSpan.Slice(dstIdx, sizeof(int)), gsPack.sh0Size);
-                    dstIdx += sizeof(int);
-
-                    BitConverter.TryWriteBytes(targetSpan.Slice(dstIdx, sizeof(int)), gsPack.shNcentroidsSize);
-                    dstIdx += sizeof(int);
-
-                    BitConverter.TryWriteBytes(targetSpan.Slice(dstIdx, sizeof(int)), gsPack.shNlablesSize);
-                    dstIdx += sizeof(int);
-
-
-                    // --- FLOATS COPY (MemoryMarshal) ---
-                    // minimum
-                    int minBytes = 3 * sizeof(float);
-                    ReadOnlySpan<float> minSpan = gsPack.min;
-                    MemoryMarshal.AsBytes(minSpan).CopyTo(targetSpan.Slice(dstIdx, minBytes));
-                    dstIdx += minBytes;
-
-                    // maximum
-                    int maxBytes = 3 * sizeof(float);
-                    ReadOnlySpan<float> maxSpan = gsPack.max;
-                    MemoryMarshal.AsBytes(maxSpan).CopyTo(targetSpan.Slice(dstIdx, maxBytes));
-                    dstIdx += maxBytes;
-
-                    // scales codebook
-                    int scBytes = 256 * sizeof(float);
-                    ReadOnlySpan<float> scSpan = gsPack.scalesCodebook;
-                    MemoryMarshal.AsBytes(scSpan).CopyTo(targetSpan.Slice(dstIdx, scBytes));
-                    dstIdx += scBytes;
-
-                    // sh0 codebook
-                    int sh0Bytes = 256 * sizeof(float);
-                    ReadOnlySpan<float> sh0Span = gsPack.sh0Codebook;
-                    MemoryMarshal.AsBytes(sh0Span).CopyTo(targetSpan.Slice(dstIdx, sh0Bytes));
-                    dstIdx += sh0Bytes;
-
-                    // shN codebook
-                    int shNBytes = 256 * sizeof(float);
-                    ReadOnlySpan<float> shNSpan = gsPack.shNcodebook;
-                    MemoryMarshal.AsBytes(shNSpan).CopyTo(targetSpan.Slice(dstIdx, shNBytes));
-                    dstIdx += shNBytes;
-
-
-                    // --- COMPRESSED BYTE DATA COPY ---
-                    // compressed lower means
-                    ReadOnlySpan<byte> meansLSpan = gsPack.c_meansL;
-                    meansLSpan.CopyTo(targetSpan.Slice(dstIdx, gsPack.meansLSize));
-                    dstIdx += gsPack.meansLSize;
-
-                    // compressed upper means
-                    ReadOnlySpan<byte> meansUSpan = gsPack.c_meansU;
-                    meansUSpan.CopyTo(targetSpan.Slice(dstIdx, gsPack.meansUSize));
-                    dstIdx += gsPack.meansUSize;
-
-                    // compressed scales
-                    ReadOnlySpan<byte> scalesSpan = gsPack.c_scales;
-                    scalesSpan.CopyTo(targetSpan.Slice(dstIdx, gsPack.scalesSize));
-                    dstIdx += gsPack.scalesSize;
-
-                    // compressed quats
-                    ReadOnlySpan<byte> quatsSpan = gsPack.c_quats;
-                    quatsSpan.CopyTo(targetSpan.Slice(dstIdx, gsPack.quatsSize));
-                    dstIdx += gsPack.quatsSize;
-
-                    // compressed sh0s
-                    ReadOnlySpan<byte> sh0sSpan = gsPack.c_sh0;
-                    sh0sSpan.CopyTo(targetSpan.Slice(dstIdx, gsPack.sh0Size));
-                    dstIdx += gsPack.sh0Size;
-
-                    // compressed shn centroids
-                    ReadOnlySpan<byte> centroidsSpan = gsPack.c_shNcentroids;
-                    centroidsSpan.CopyTo(targetSpan.Slice(dstIdx, gsPack.shNcentroidsSize));
-                    dstIdx += gsPack.shNcentroidsSize;
-
-                    // compressed shN lables
-                    ReadOnlySpan<byte> lablesSpan = gsPack.c_shNlables;
-                    lablesSpan.CopyTo(targetSpan.Slice(dstIdx, gsPack.shNlablesSize));
-                    dstIdx += gsPack.shNlablesSize;
+                    // 3. Copy compressed payloads
+                    if (sLen > 0) { gsPack.compressedSplats.AsSpan().CopyTo(targetSpan.Slice(dstIdx, sLen)); dstIdx += sLen; }
+                    if (lLen > 0) { gsPack.compressedSHLabels.AsSpan().CopyTo(targetSpan.Slice(dstIdx, lLen)); dstIdx += lLen; }
+                    if (cLen > 0) { gsPack.compressedCentroids.AsSpan().CopyTo(targetSpan.Slice(dstIdx, cLen)); dstIdx += cLen; }
                 }
             }
 

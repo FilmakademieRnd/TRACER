@@ -33,13 +33,16 @@ using System;
 using System.Collections.Generic;
 using Unity.Collections;
 using UnityEngine;
-using UnityEngine.Rendering;
 using UnityEngine.EventSystems;
+using UnityEngine.PlayerLoop;
+using UnityEngine.Rendering;
 
 namespace tracer{
 
     public class EvaluationHelper : MonoBehaviour{
         
+        public const bool SHOW_DEBUG_LOG = false;
+
         #region SINGLETON
         private static EvaluationHelper _instance;
         private static readonly object _lock = new object();
@@ -108,8 +111,9 @@ namespace tracer{
         }
 
         // gets called when sceneManager emits a sceneReady event
-        public void OnSceneReady(object sender, EventArgs e){  
+        public void OnSceneReady(object sender, EventArgs e){
             ModifyMaterialsForIDs();
+            UpdateIDTexture(); // Pre-warm ID buffer immediately so the very first click/controller press has valid IDs
 
             switch (calcBehaviour) {
                 case CalculationBehaviourEnum.ongoing:
@@ -121,12 +125,14 @@ namespace tracer{
                     core.getManager<InputManager>().anyInputEvent += OnAnyInputEvent;
                     break;
             }
-
-            Debug.Log("<color=green>OnSceneReady within EvaluationHelper initialized with settings <b>"+calcBehaviour.ToString()+"</b></color>");
+            if(SHOW_DEBUG_LOG)
+                Debug.Log("<color=green>OnSceneReady within EvaluationHelper initialized with settings <b>"+calcBehaviour.ToString()+"</b></color>");
         }
 
         private void OnDestroy(){
-            if(core == null) //never initialized or it's a duplicate
+            DisposeMeasurementResources();
+
+            if (core == null) //never initialized or it's a duplicate
                 return;
 
             core.getManager<SceneManager>().sceneReady -= OnSceneReady;
@@ -245,8 +251,7 @@ namespace tracer{
                 renderer.sharedMaterial = GetSelectableMaterial(renderer.sharedMaterial);
                 sceneObjectMatsChanged++;
             }
-
-            foreach (GsplatRenderer gsplat in core.getManager<SceneManager>().scnRoot.GetComponentsInChildren<GsplatRenderer>(true))
+			foreach (GsplatRenderer gsplat in core.getManager<SceneManager>().scnRoot.GetComponentsInChildren<GsplatRenderer>(true))
             {
                 SceneObject sceneObject = gsplat.GetComponentInParent<SceneObject>(true);
                 if (sceneObject == null || sceneObject is SceneObjectCamera || sceneObject is SceneObjectLight)
@@ -262,9 +267,8 @@ namespace tracer{
                 gsplat.AssignSelectableId(m_selectableIdPropertyId, packedId);
                 sceneObjectMatsChanged++;
             }
-
-
-            Debug.Log("<color=green>IDExtractorModule modified <b>"+sceneObjectMatsChanged+"</b> sceneObject materials and <b>"+nonSceneObjectMatsChanged+"</b> non-so materials</color>");
+            if(SHOW_DEBUG_LOG)
+                Debug.Log("<color=green>IDExtractorModule modified <b>"+sceneObjectMatsChanged+"</b> sceneObject materials and <b>"+nonSceneObjectMatsChanged+"</b> non-so materials</color>");
         }
         #endregion
 
@@ -393,10 +397,7 @@ namespace tracer{
             // Perform the render
             mainCam.RenderWithShader(objectIdShader, SelectableTypeName);
 
-            // render splats for selection
-            mainCam.RenderWithShader(objectIdShader, SelectableTypeName);
-            GsplatRenderer.RenderSelectableIds(mainCam, gpuTexture, selectableLayer);
-
+            GsplatRenderer.RenderSelectableIds(mainCam, gpuTexture, selectableLayer);							  
             // Restore camera state
             mainCam.targetTexture   = oldRenderTexture;
             mainCam.clearFlags      = oldClearFlags;
@@ -482,30 +483,37 @@ namespace tracer{
         //! @param screen-pos position we should use to check
         //! TODO: add buffer, add var to deny buffer
         //!
-        public OperationLayer EvaluateOperationLayer(Vector2 screenPos){
-            //if in buffer, return this
-            if(Is2DUI(screenPos)){
-                //Debug.Log("OperationLayer <color=grey>2DUI</color>");
+        public OperationLayer EvaluateOperationLayer(Vector2 screenPos)
+        {
+            if (Is2DUI(screenPos))
+            {
+                if (SHOW_DEBUG_LOG)
+                    Debug.Log("OperationLayer <color=grey>2DUI</color>");
                 return OperationLayer.UI2D;
-            }else if(Is3DUI(screenPos)){
-                //Debug.Log("OperationLayer <color=grey>3DUI</color>");
+            }
+            else if (Is3DUI(screenPos))
+            {
+                if (SHOW_DEBUG_LOG)
+                    Debug.Log("OperationLayer <color=grey>3DUI</color>");
                 return OperationLayer.UI3D;
-            }else if (IsSceneObject(screenPos) || IsSceneObjectAtPixel(screenPos)) {
-                //Debug.Log("OperationLayer <color=grey>SCENEOBJECT</color>");
+            }
+            else if (IsSceneObjectAtPixel(screenPos) || IsSceneObject(screenPos))
+            {
+                if (SHOW_DEBUG_LOG)
+                    Debug.Log("OperationLayer <color=grey>SCENEOBJECT</color>");
                 return OperationLayer.SCENEOBJECT;
-            }else{
-                //Debug.Log("OperationLayer <color=grey>OTHER</color>");
+            }
+            else
+            {
+                if (SHOW_DEBUG_LOG)
+                    Debug.Log("OperationLayer <color=grey>OTHER</color>");
                 return OperationLayer.OTHER;
             }
         }
 
-        //TODO: implement a buffering system for screenPos and all queries!
-
-        public SceneObject EvaluateSceneObject(Vector2 screenPos){
-            //how to implement an iterative selection of SceneObjects when clicking repeatingly at the same pos/obj?
-            //  -> maybe within another "EvaluateSceneObjectsIterative"
-
-            if (IsSceneObject(screenPos) || IsSceneObjectAtPixel(screenPos)) 
+        public SceneObject EvaluateSceneObject(Vector2 screenPos)
+        {
+            if (IsSceneObjectAtPixel(screenPos) || IsSceneObject(screenPos))
                 return m_sceneObjectWeHit;
 
             return null;
@@ -641,6 +649,322 @@ namespace tracer{
 
         #endregion
 
+        #region 3D MEASUREMENT & HEIGHT OVER GROUND
+
+        // [SEIM] to be deleted!
+
+        // EXAMPLES OF HOW TO USE 3D MEASUREMENT //
+
+        //// 3D SURFACE SNAPPING & DISTANCE MEASUREMENT ////
+        // Both methods (CurrentHeightOverGround and TryGetSurfaceWorldPosition, not the
+        // examples) are non-blocking (AsyncGPUReadback) and self-throttling via
+        // m_surfaceReadbackPending and m_hogReadbackPending, respectively. They can
+        // therefore be safely called in every Update() frame as long as the respective
+        // tool is active.
+
+        // As long as the user drags a measurement tool or an anchor point across the
+        // screen (OnDrag / Update), update the WorldPos buffer and read the 3D world
+        // position under the cursor.
+
+        //private void UpdateMeasurementTool(Vector2 cursorScreenPos)
+        //{
+        //    var helper = EvaluationHelper.Instance;
+
+        //    // 1. Trigger async GPU pass (automatically skips if a readback is already in flight)
+        //    helper.RequestSurfaceWorldPosUpdate();
+
+        //    // 2. Query snapped 3D world position on polygons OR Gaussian Splats
+        //    if (helper.TryGetSurfaceWorldPosition(cursorScreenPos, out Vector3 snappedWorldPos))
+        //    {
+        //        m_snapMarker.position = snappedWorldPos;
+
+        //        // Example: distance between two snapped 3D points
+        //        float distanceMeters = Vector3.Distance(m_startPoint, snappedWorldPos);
+        //        m_distanceLabel.text = $"{distanceMeters:F2} m";
+        //    }
+        //}
+
+        //// HEIGHT OVER GROUND(AS LONG AS THE TOOL IS ENABLED) ////
+        // As long as the toggle is enabled and a SceneObject is selected(or moved),
+        // update the 16 × 16 top-down normal query in the Update method and read
+        // the height and ground point.
+
+        //private void UpdateHeightOverGroundTool(SceneObject selectedObject)
+        //{
+        //    if (!m_isHeightOverGroundActive || selectedObject == null)
+        //        return;
+
+        //    var helper = EvaluationHelper.Instance;
+
+        //    // 1. Run 16x16 top-down ortho plumb-line query beneath selectedObject
+        //    helper.UpdateHeightOverGround(selectedObject);
+
+        //    // 2. Read result (automatically ignores selectedObject's own meshes & splats)
+        //    if (helper.HasValidHeightOverGround)
+        //    {
+        //        float heightMeters = helper.CurrentHeightOverGround;
+        //        Vector3 groundHitPoint = helper.CurrentGroundPoint;
+
+        //        // Draw plumb line from object bottom down to groundHitPoint
+        //        Vector3 topAnchor = new Vector3(groundHitPoint.x, groundHitPoint.y + heightMeters, groundHitPoint.z);
+        //        m_plumbLine.SetPosition(0, topAnchor);
+        //        m_plumbLine.SetPosition(1, groundHitPoint);
+        //        m_heightLabel.text = $"{heightMeters:F2} m";
+        //    }
+        //}
+
+
+        private Shader m_worldPosShader;
+
+        // 1. Surface Snapping Pass (active only while a 3D measure/snap tool is dragging)
+        private RenderTexture m_surfaceWorldPosRT;
+        private NativeArray<Unity.Mathematics.half4> m_surfaceWorldPosCpu;
+        private int m_surfaceWidth, m_surfaceHeight;
+        private bool m_surfaceReadbackPending = false;
+
+        // 2. Height-over-Ground Pass (16x16 top-down ortho camera, active only while tool is toggled on)
+        private const int k_hogResolution = 16;
+        private Camera m_hogCamera;
+        private RenderTexture m_hogRT;
+        private bool m_hogReadbackPending = false;
+        private float m_hogQueryOriginY;
+
+        public bool HasValidHeightOverGround { get; private set; }
+        public float CurrentHeightOverGround { get; private set; }
+        public Vector3 CurrentGroundPoint { get; private set; }
+
+        //!
+        //! Triggers an asynchronous WorldPos render pass for 3D surface snapping (polygons + splats).
+        //! Call this only while a 3D measurement or snapping tool is actively being moved.
+        //!
+        public void RequestSurfaceWorldPosUpdate()
+        {
+            if (m_surfaceReadbackPending || mainCam == null)
+                return;
+
+            if (m_worldPosShader == null)
+                m_worldPosShader = Resources.Load<Shader>("Shader/WorldPos");
+            if (m_worldPosShader == null)
+                return;
+
+            int w = Mathf.Max(1, (int)(mainCam.pixelWidth * scaleDivisor));
+            int h = Mathf.Max(1, (int)(mainCam.pixelHeight * scaleDivisor));
+
+            if (m_surfaceWorldPosRT == null || m_surfaceWidth != w || m_surfaceHeight != h)
+            {
+                if (m_surfaceWorldPosRT != null) { m_surfaceWorldPosRT.Release(); Destroy(m_surfaceWorldPosRT); }
+                if (m_surfaceWorldPosCpu.IsCreated) m_surfaceWorldPosCpu.Dispose();
+
+                m_surfaceWidth = w;
+                m_surfaceHeight = h;
+                m_surfaceWorldPosRT = new RenderTexture(w, h, 16, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear)
+                {
+                    filterMode = FilterMode.Point
+                };
+                m_surfaceWorldPosCpu = new NativeArray<Unity.Mathematics.half4>(w * h, Allocator.Persistent);
+            }
+
+            RenderTexture oldRT = mainCam.targetTexture;
+            CameraClearFlags oldClear = mainCam.clearFlags;
+            Color oldBg = mainCam.backgroundColor;
+            RenderingPath oldPath = mainCam.renderingPath;
+            bool oldMsaa = mainCam.allowMSAA;
+            int oldMask = mainCam.cullingMask;
+
+            mainCam.targetTexture = m_surfaceWorldPosRT;
+            mainCam.clearFlags = CameraClearFlags.SolidColor;
+            mainCam.backgroundColor = Color.clear; // w = 0 indicates empty background
+            mainCam.renderingPath = RenderingPath.Forward;
+            mainCam.allowMSAA = false;
+            mainCam.cullingMask = selectableLayer;
+
+            mainCam.RenderWithShader(m_worldPosShader, SelectableTypeName);
+            GsplatRenderer.RenderWorldPositions(mainCam, m_surfaceWorldPosRT, selectableLayer, null);
+
+            mainCam.targetTexture = oldRT;
+            mainCam.clearFlags = oldClear;
+            mainCam.backgroundColor = oldBg;
+            mainCam.renderingPath = oldPath;
+            mainCam.allowMSAA = oldMsaa;
+            mainCam.cullingMask = oldMask;
+
+            m_surfaceReadbackPending = true;
+            AsyncGPUReadback.Request(m_surfaceWorldPosRT, 0, TextureFormat.RGBAHalf, OnSurfaceWorldPosReadback);
+        }
+
+        private void OnSurfaceWorldPosReadback(AsyncGPUReadbackRequest request)
+        {
+            if (!request.hasError && request.done && m_surfaceWorldPosCpu.IsCreated)
+                request.GetData<Unity.Mathematics.half4>().CopyTo(m_surfaceWorldPosCpu);
+
+            m_surfaceReadbackPending = false;
+        }
+
+        //!
+        //! Queries the latest 3D world-space surface point at the given screen coordinate (polygons + splats).
+        //!
+        //! @param screenPos Cursor or touch screen position in pixels.
+        //! @param worldPos Snapped 3D world-space position if a valid surface was hit.
+        //! @return True if a valid polygon or splat surface exists under screenPos.
+        //!
+        public bool TryGetSurfaceWorldPosition(Vector2 screenPos, out Vector3 worldPos)
+        {
+            worldPos = Vector3.zero;
+            if (!m_surfaceWorldPosCpu.IsCreated || m_surfaceWidth <= 0 || m_surfaceHeight <= 0)
+                return false;
+
+            int sx = Mathf.Clamp((int)(screenPos.x * scaleDivisor), 0, m_surfaceWidth - 1);
+            int sy = Mathf.Clamp((int)(screenPos.y * scaleDivisor), 0, m_surfaceHeight - 1);
+            Unity.Mathematics.half4 sample = m_surfaceWorldPosCpu[sy * m_surfaceWidth + sx];
+
+            if ((float)sample.w > 0.5f)
+            {
+                worldPos = new Vector3((float)sample.x, (float)sample.y, (float)sample.z);
+                return true;
+            }
+            return false;
+        }
+
+        //!
+        //! Updates the 16x16 top-down orthographic plumb-line measurement beneath the specified SceneObject.
+        //! Call this continuously while the Height-over-Ground tool is active.
+        //!
+        //! @param targetObj The SceneObject whose height above the nearest surface below is measured.
+        //! @param maxDropDistance Maximum downward search distance in meters (default: 100m).
+        //!
+        public void UpdateHeightOverGround(SceneObject targetObj, float maxDropDistance = 100f)
+        {
+            if (targetObj == null)
+            {
+                HasValidHeightOverGround = false;
+                return;
+            }
+
+            if (m_hogReadbackPending)
+                return;
+
+            if (m_worldPosShader == null)
+                m_worldPosShader = Resources.Load<Shader>("Shader/WorldPos");
+            if (m_worldPosShader == null)
+                return;
+
+            if (m_hogRT == null)
+            {
+                m_hogRT = new RenderTexture(k_hogResolution, k_hogResolution, 16, RenderTextureFormat.ARGBFloat, RenderTextureReadWrite.Linear)
+                {
+                    filterMode = FilterMode.Point
+                };
+                m_hogRT.Create();
+            }
+
+            if (m_hogCamera == null)
+            {
+                GameObject camGo = new GameObject("_TracerHeightOverGroundCam") { hideFlags = HideFlags.HideAndDontSave };
+                m_hogCamera = camGo.AddComponent<Camera>();
+                m_hogCamera.enabled = false;
+                m_hogCamera.orthographic = true;
+                m_hogCamera.clearFlags = CameraClearFlags.SolidColor;
+                m_hogCamera.backgroundColor = Color.clear;
+                m_hogCamera.renderingPath = RenderingPath.Forward;
+                m_hogCamera.allowMSAA = false;
+                m_hogCamera.targetTexture = m_hogRT;
+            }
+
+            Bounds objBounds = CalculateObjectWorldBounds(targetObj.gameObject);
+            m_hogQueryOriginY = objBounds.min.y;
+            float footprintRadius = Mathf.Clamp(Mathf.Max(objBounds.extents.x, objBounds.extents.z), 0.15f, 2.5f);
+
+            // Place top-down camera slightly above the object's bottom plane looking straight down
+            Vector3 camOrigin = new Vector3(objBounds.center.x, m_hogQueryOriginY + 0.05f, objBounds.center.z);
+            m_hogCamera.transform.SetPositionAndRotation(camOrigin, Quaternion.LookRotation(Vector3.down, Vector3.forward));
+            m_hogCamera.orthographicSize = footprintRadius;
+            m_hogCamera.nearClipPlane = 0.01f;
+            m_hogCamera.farClipPlane = maxDropDistance + 0.05f;
+            m_hogCamera.cullingMask = selectableLayer;
+
+            // Temporarily hide targetObj's renderers so polygon self-geometry doesn't occlude the ground
+            Renderer[] selfRenderers = targetObj.GetComponentsInChildren<Renderer>(false);
+            bool[] prevStates = new bool[selfRenderers.Length];
+            for (int i = 0; i < selfRenderers.Length; i++)
+            {
+                prevStates[i] = selfRenderers[i].enabled;
+                selfRenderers[i].enabled = false;
+            }
+
+            m_hogCamera.RenderWithShader(m_worldPosShader, SelectableTypeName);
+
+            for (int i = 0; i < selfRenderers.Length; i++)
+                selfRenderers[i].enabled = prevStates[i];
+
+            // Render splat surfaces excluding targetObj itself
+            GsplatRenderer.RenderWorldPositions(m_hogCamera, m_hogRT, selectableLayer, targetObj.gameObject);
+
+            m_hogReadbackPending = true;
+            AsyncGPUReadback.Request(m_hogRT, 0, TextureFormat.RGBAFloat, OnHeightOverGroundReadback);
+        }
+
+        private void OnHeightOverGroundReadback(AsyncGPUReadbackRequest request)
+        {
+            m_hogReadbackPending = false;
+            if (request.hasError || !request.done)
+                return;
+
+            NativeArray<Vector4> pixels = request.GetData<Vector4>();
+            float highestGroundY = float.NegativeInfinity;
+            Vector3 bestPoint = Vector3.zero;
+            bool found = false;
+
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                Vector4 p = pixels[i];
+                if (p.w > 0.5f && p.y <= m_hogQueryOriginY + 0.01f && p.y > highestGroundY)
+                {
+                    highestGroundY = p.y;
+                    bestPoint = new Vector3(p.x, p.y, p.z);
+                    found = true;
+                }
+            }
+
+            HasValidHeightOverGround = found;
+            if (found)
+            {
+                CurrentGroundPoint = bestPoint;
+                CurrentHeightOverGround = Mathf.Max(0f, m_hogQueryOriginY - highestGroundY);
+            }
+        }
+
+        private Bounds CalculateObjectWorldBounds(GameObject go)
+        {
+            GsplatRenderer gsplat = go.GetComponentInChildren<GsplatRenderer>();
+            if (gsplat != null && gsplat.GpuResource != null)
+            {
+                Bounds local = gsplat.GpuResource.Bounds;
+                Vector3 center = gsplat.transform.TransformPoint(local.center);
+                Vector3 ext = Vector3.Scale(local.extents, gsplat.transform.lossyScale);
+                return new Bounds(center, ext * 2f);
+            }
+
+            Renderer[] renderers = go.GetComponentsInChildren<Renderer>();
+            if (renderers.Length > 0)
+            {
+                Bounds combined = renderers[0].bounds;
+                for (int i = 1; i < renderers.Length; i++)
+                    combined.Encapsulate(renderers[i].bounds);
+                return combined;
+            }
+
+            return new Bounds(go.transform.position, Vector3.one * 0.5f);
+        }
+
+        private void DisposeMeasurementResources()
+        {
+            if (m_surfaceWorldPosRT != null) { m_surfaceWorldPosRT.Release(); Destroy(m_surfaceWorldPosRT); m_surfaceWorldPosRT = null; }
+            if (m_surfaceWorldPosCpu.IsCreated) m_surfaceWorldPosCpu.Dispose();
+            if (m_hogRT != null) { m_hogRT.Release(); Destroy(m_hogRT); m_hogRT = null; }
+            if (m_hogCamera != null) { Destroy(m_hogCamera.gameObject); m_hogCamera = null; }
+        }
+        #endregion
+
         #region SCENE OBJECT NAVIGATOR
 
         public enum NavDirection { Left, Right }
@@ -658,8 +982,9 @@ namespace tracer{
             if (currentSelection == null){
                 Vector2 screenCenter = new Vector2(0.5f, 0.5f);
 
-                foreach (var obj in sceneObjects){
-                    if (obj == null || !obj.gameObject.activeInHierarchy || !IsSelectableWithRole(obj, role)) continue;
+                foreach (var obj in sceneObjects)
+                {
+                    if (obj == null || obj == currentSelection || !obj.gameObject.activeInHierarchy || !IsSelectableWithRole(obj, role)) continue;
 
                     Vector3 vp = mainCam.WorldToViewportPoint(obj.transform.position);
 

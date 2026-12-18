@@ -106,14 +106,6 @@ namespace tracer
             return ManipulationLayer;
         }
 
-        //! 
-        //! holds all (static) renderers for other evaluations
-        //! e.g. the HeightOverGround check
-        //!
-        private StaticMeshQuadtree meshQuadtree;
-
-        public StaticMeshQuadtree GetStaticMeshQuadTree(){ return meshQuadtree;}
-
         //!
         //! Areference to the About Menu prefab.
         //!
@@ -329,22 +321,8 @@ namespace tracer
 
             settings.roles.hasChanged += changeActiveRole;
 
-            //core.getManager<SceneManager>().sceneReady += SceneReadyEvent;
-
             CreateSettingsMenu();
             createStartMenu();
-
-            startMenu
-                .Begin(MenuItem.IType.HSPLIT)
-                    .Add("Role")
-                    .Add(settings.roles)
-                .End();
-        }
-
-        private void SceneReadyEvent(object sender, EventArgs e)
-        {
-            meshQuadtree = new StaticMeshQuadtree();
-            meshQuadtree.BuildTree();
         }
 
         public void ColorGameObjectActive(GameObject go)
@@ -362,7 +340,6 @@ namespace tracer
         public override void Cleanup()
         {
             base.Cleanup();
-            //core.getManager<SceneManager>().sceneReady -= SceneReadyEvent;
             settings.uiScale.hasChanged -= updateCanvasScales;
             core.orientationChangedEvent -= updateCanvasScales;
             settings.roles.hasChanged -= changeActiveRole;
@@ -623,27 +600,42 @@ namespace tracer
             foreach (FieldInfo info in infos)
             {
                 object o = info.GetValue(settings);
+                if (o == null) continue;
+
                 Attribute a = info.GetCustomAttribute(typeof(ShowInMenu));
+                // Only show fields marked with [ShowInMenu] (optional, remove if not desired)
+                if (a == null) continue; 
 
                 menu = menu.Begin(MenuItem.IType.HSPLIT);  // <<< start HSPLIT
 
-                if ((o.GetType().BaseType.BaseType == typeof(AbstractParameter) ||
-                     o.GetType() == typeof(ClassParameter<string>) ||
-                      o.GetType() == typeof(ListParameter)) &&
-                     (a != null))
+                // Check if the field is a TRACER parameter
+                if (o is AbstractParameter param)
                 {
                     menu = menu.Add(info.Name);
-                    menu = menu.Add((AbstractParameter)info.GetValue(settings));
+
+                    // In case the UI renderer cannot display ClassParameter<string> as text/textbox on its own:
+                    if (param is ClassParameter<string> stringParam)
+                    {
+                        menu = menu.Add(stringParam.value); // Passes the plain string (IType.TEXT)
+                                                            // If it should be editable, use this instead:
+                                                            // menu = menu.Add(MenuItem.IType.TEXTBOX, stringParam);
+                    }
+                    else
+                    {
+                        menu = menu.Add(param);
+                    }
                 }
-                else if (info.GetValue(settings).GetType().BaseType != typeof(AbstractParameter) )
+                // Standard C# fields (not an AbstractParameter)
+                else
                 {
                     menu = menu.Add(info.Name);
-                    menu = menu.Add(info.GetValue(settings).ToString());
+                    menu = menu.Add(o.ToString());
                 }
 
-                menu.End();  // <<< end HSPLIT
+                menu = menu.End();  // <<< end HSPLIT
             }
         }
+
 
         //!
         //! Function to create the start menu shown on TRACER startup.
@@ -654,9 +646,14 @@ namespace tracer
                 .Begin(MenuItem.IType.VSPLIT)
                     .Begin(MenuItem.IType.VSPLIT)
                         .Add("Connect to a server or load the demo scene...", true)
+                    .End()
+                    .Begin(MenuItem.IType.HSPLIT)
+                        .Add("Role")
+                        .Add(settings.roles)
                     .End();
 
-            m_startMenu.caption = "TRACER";
+
+            m_startMenu.caption = "TRACER";                
         }
 
         //!

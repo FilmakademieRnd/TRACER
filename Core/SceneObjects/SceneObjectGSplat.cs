@@ -36,15 +36,15 @@ namespace tracer
     //!
     public class SceneObjectGSplat : SceneObject
     {
-        //!
-        //! 
-        //!
-        public Parameter<float> scaleFactor;
+        ////!
+        ////! 
+        ////!
+        //public Parameter<float> scaleFactor;
 
-        //!
-        //! 
-        //!
-        public Parameter<float> brightness;
+        ////!
+        ////! 
+        ////!
+        //public Parameter<float> brightness;
 
         private GsplatRenderer m_renderer;
 
@@ -69,10 +69,10 @@ namespace tracer
             base.Awake();
             m_renderer = GetComponent<GsplatRenderer>();
 
-            scaleFactor = new Parameter<float>(m_renderer.m_ScaleFactor, "scaleFactor", this, true, UIManager.Roles.EXPERT);
-            scaleFactor.hasChanged += updateScaleFactor;
-            brightness = new Parameter<float>(m_renderer.m_Brightness, "brightness", this, true, UIManager.Roles.EXPERT);
-            brightness.hasChanged += updateBrightness;
+            //scaleFactor = new Parameter<float>(m_renderer.m_ScaleFactor, "scaleFactor", this, true, UIManager.Roles.EXPERT);
+            //scaleFactor.hasChanged += updateScaleFactor;
+            //brightness = new Parameter<float>(m_renderer.m_Brightness, "brightness", this, true, UIManager.Roles.EXPERT);
+            //brightness.hasChanged += updateBrightness;
         }
 
         //!
@@ -81,8 +81,8 @@ namespace tracer
         public override void OnDestroy()
         {
             base.OnDestroy();
-            scaleFactor.hasChanged -= updateScaleFactor;
-            brightness.hasChanged -= updateBrightness;
+            //scaleFactor.hasChanged -= updateScaleFactor;
+            //brightness.hasChanged -= updateBrightness;
         }
 
         // Update is called once per frame
