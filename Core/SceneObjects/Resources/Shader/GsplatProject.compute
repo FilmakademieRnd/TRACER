@@ -42,6 +42,7 @@ float4x4 _MatrixP;
 uint _UseMultiObject;
 
 StructuredBuffer<uint> _SplatObjectIndexBuffer;
+StructuredBuffer<uint> _LodArgsBuffer;
 StructuredBuffer<SplatObjectInstanceData> _SplatObjectsBuffer;
 
 StructuredBuffer<uint4> _PositionBuffer;
@@ -164,11 +165,13 @@ float SampleSplatShadow(float3 worldPos)
 void ProjectSplats(uint3 id : SV_DispatchThreadID)
 {
     uint orderId = id.x;
-    if (orderId >= _SplatCount)
+    uint activeCount = _LodArgsBuffer[5];
+    if (orderId >= activeCount)
         return;
 
     uint baseOut = orderId * 2u;
-    uint splatId = _OrderBuffer[orderId];
+    uint inactiveOffset = _SplatCount - activeCount;
+    uint splatId = _OrderBuffer[inactiveOffset + orderId];
     uint4 packedData = _PositionBuffer[splatId];
 
     // 1. Early alpha cull
@@ -200,7 +203,7 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
         activeScale = obj.paramsVec.x;
         activeBrightness = obj.paramsVec.y;
         activeHighlight = obj.highlightColor;
-        activeRelight = obj.flagsVec.x;
+        activeRelight = obj.flagsVec.x & 1u;
         activeRecvShadow = obj.flagsVec.y;
         activeRelightStr = asfloat(obj.flagsVec.z);
         activeShadowStr = asfloat(obj.flagsVec.w);
@@ -286,14 +289,8 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
     float l1 = 2.0 * min(sqrt(2.0 * lambda1), vmin);
     float l2 = 2.0 * min(sqrt(2.0 * lambda2), vmin);
 
-    if (l1 < 0.8 && l2 < 0.8)
-    {
-        _ProjectedSplatBuffer[baseOut] = uint4(0, 0, 0, 0);
-        return;
-    }
-
     float2 c = float2(w, w) / _ScreenParams.xy;
-    float maxL = max(l1, l2);
+    float maxL = max(l1, l2) * activeScale;
     if (any(abs(centerProj.xy) - float2(maxL, maxL) * c > float2(w, w)))
     {
         _ProjectedSplatBuffer[baseOut] = uint4(0, 0, 0, 0);
@@ -301,18 +298,24 @@ void ProjectSplats(uint3 id : SV_DispatchThreadID)
     }
 
     float2 diagonalVector = normalize(float2(offDiagonal, lambda1 - diagonal1));
-    float clip = min(1.0, sqrt(-log((1.0 / 255.0) / alpha)) * 0.5);
-    float uvScale = activeScale * clip;
+    float clip = min(1.0, sqrt(-log((1.0 / 255.0) / max(alpha, 1e-4))) * 0.5);
 
-    float2 axis1 = (l1 * diagonalVector) * c * uvScale;
-    float2 axis2 = (l2 * float2(diagonalVector.y, -diagonalVector.x)) * c * uvScale;
+    // Keep uvScale independent of activeScale so the Gaussian kernel actually expands to fill gaps at distance
+    float uvScale = clip;
+    float quadScale = activeScale * clip;
 
-    // 5. Sub-pixel cull & Close-Up Overdraw Clamp
+    float2 axis1 = (l1 * diagonalVector) * c * quadScale;
+    float2 axis2 = (l2 * float2(diagonalVector.y, -diagonalVector.x)) * c * quadScale;
+
+    // 5. Minimum screen-space size floor (prevents distant objects from vanishing) & close-up overdraw clamp
     float maxAxisNDC = max(length(axis1), length(axis2));
-    if (maxAxisNDC * max(_ScreenParams.x, _ScreenParams.y) * 0.5 < (w * 0.8))
+    float minRadiusNDC = w * 0.45 / max(_ScreenParams.x, _ScreenParams.y);
+    if (maxAxisNDC > 1e-6 && maxAxisNDC < minRadiusNDC)
     {
-        _ProjectedSplatBuffer[baseOut] = uint4(0, 0, 0, 0);
-        return;
+        float boost = minRadiusNDC / maxAxisNDC;
+        axis1 *= boost;
+        axis2 *= boost;
+        maxAxisNDC = minRadiusNDC;
     }
 
     float maxRadiusNDC = w * 0.65;

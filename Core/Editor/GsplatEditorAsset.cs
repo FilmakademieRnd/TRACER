@@ -81,8 +81,11 @@ namespace tracer
                 }
             }
 
+            // Sort splats descending by importance so continuous prefix-LOD thins Editor previews uniformly
+            int finalCount = GsplatImportancePruner.PruneInPlace(packedSplats, packedSHLabels, count, 1.0f, true);
+
             Bounds bounds = new Bounds(boundsCenter, boundsExtents * 2f);
-            GsplatRenderer.RenderResource resource = new GsplatRenderer.RenderResource(packedSplats, packedSHLabels, unpackedSHCentroids, count, bounds);
+            GsplatRenderer.RenderResource resource = new GsplatRenderer.RenderResource(packedSplats, packedSHLabels, unpackedSHCentroids, finalCount, bounds);
 
             packedSplats.Dispose();
             if (packedSHLabels.IsCreated) packedSHLabels.Dispose();
@@ -90,6 +93,7 @@ namespace tracer
 
             return resource;
         }
+
     }
 }
 #endif

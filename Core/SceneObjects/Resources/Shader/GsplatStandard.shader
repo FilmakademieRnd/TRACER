@@ -23,8 +23,9 @@
             #include "UnityCG.cginc"
 
             // Pre-projected & already depth-sorted 32-byte (2 x uint4) splat buffer (100% linear coalesced reads)
-            StructuredBuffer<uint4> _ProjectedSplatBuffer;
             uint _SplatCount;
+            StructuredBuffer<uint4> _ProjectedSplatBuffer;
+            StructuredBuffer<uint> _LodArgsBuffer;
 
             struct appdata
             {
@@ -48,7 +49,8 @@
 
                 uint subInstanceId = (uint)round(v.vertex.z);
                 uint globalSplatOrder = v.instanceID * 128U + subInstanceId;
-                if (globalSplatOrder >= _SplatCount)
+                uint activeCount = _LodArgsBuffer[5];
+                if (globalSplatOrder >= activeCount)
                     return o;
 
                 uint baseIdx = globalSplatOrder * 2u;
@@ -461,6 +463,7 @@
 
             StructuredBuffer<uint4> _ProjectedSplatBuffer;
             StructuredBuffer<uint> _OrderBuffer;
+            StructuredBuffer<uint> _LodArgsBuffer;
             StructuredBuffer<uint> _SplatObjectIndexBuffer;
             StructuredBuffer<SplatObjectInstanceData> _SplatObjectsBuffer;
 
@@ -488,31 +491,35 @@
 
                 uint subInstanceId = (uint)round(v.vertex.z);
                 uint globalSplatOrder = v.instanceID * 128U + subInstanceId;
-                if (globalSplatOrder >= _SplatCount)
+
+                uint activeCount = _LodArgsBuffer[5];
+                if (globalSplatOrder >= activeCount)
                     return o;
+
+                uint baseIdx = globalSplatOrder * 2u;
+                uint inactiveOffset = _SplatCount - activeCount;
+                uint splatId = _OrderBuffer[inactiveOffset + globalSplatOrder];
 
                 if (_UseMultiObject != 0u)
                 {
-                    uint splatId = _OrderBuffer[globalSplatOrder];
                     uint objIdx = _SplatObjectIndexBuffer[splatId];
-                    o.objId = (fixed4)_SplatObjectsBuffer[objIdx].selectableId;;
+                    o.objId = (fixed4)_SplatObjectsBuffer[objIdx].selectableId;
                 }
 
-                uint baseIdx = globalSplatOrder * 2u;
                 float4 centerClip = asfloat(_ProjectedSplatBuffer[baseIdx]);
                 if (centerClip.w <= 0.0)
                     return o;
 
                 uint4 axesAndColor = _ProjectedSplatBuffer[baseIdx + 1u];
                 float alpha = float((axesAndColor.w >> 24u) & 0xFFu) * (1.0 / 255.0);
-                if (alpha <= 0.25)
+                if (alpha <= 0.04)
                     return o;
 
                 float2 axis1 = float2(f16tof32(axesAndColor.x & 0xFFFFu), f16tof32(axesAndColor.x >> 16u));
                 float2 axis2 = float2(f16tof32(axesAndColor.y & 0xFFFFu), f16tof32(axesAndColor.y >> 16u));
                 float uvScale = f16tof32(axesAndColor.z & 0xFFFFu);
 
-                float maxRadiusSq = max(0.0, 1.0 - pow(0.25 / alpha, 0.25));
+                float maxRadiusSq = max(0.0, 1.0 - pow(0.04 / alpha, 0.25));
                 float tightClip = min(1.0, sqrt(maxRadiusSq));
 
                 float2 offset = (v.vertex.x * axis1 + v.vertex.y * axis2) * tightClip;
@@ -529,6 +536,7 @@
             }
             ENDCG
         }
+
         // ====================================================================
         // PASS 5: OBJECT WORLD POSITION 
         // ====================================================================

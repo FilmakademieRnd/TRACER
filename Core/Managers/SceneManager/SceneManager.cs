@@ -63,6 +63,12 @@ namespace tracer
             //! The filepath for loading and storing a scene.
             //!
             public ClassParameter<string> sceneFilepath;
+
+            //!
+            //! The maximum number of splats the device can draw.
+            //!
+            [ShowInMenu]
+            public Parameter<float> splatBudget;
         }
 
         //!
@@ -343,8 +349,17 @@ namespace tracer
         //!
         public SceneManager(Type moduleType, Core tracerCore) : base(moduleType, tracerCore)
         {
-            m_sceneDataHandler = new SceneDataHandler();
+            // limitation for max number of active splats in Scene
+            int activeBudget = 20;
+#if UNITY_WEBGL && !UNITY_EDITOR
+            int mobileSplatBudget = 2;  // 2M
+            int desktopSplatBudget = 10; // 10M
+            activeBudget = Application.isMobilePlatform ? mobileSplatBudget : desktopSplatBudget;
+#endif
+            settings.splatBudget = new Parameter<float>(activeBudget, "SplatBudget");
             settings.sceneFilepath = new ClassParameter<string>("VPETdefaultScene", "Filepath");
+            
+            m_sceneDataHandler = new SceneDataHandler();
 
             // create scene _parent if not there
             scnRoot = GameObject.Find("Scene");

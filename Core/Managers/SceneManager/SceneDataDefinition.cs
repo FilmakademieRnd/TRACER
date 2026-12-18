@@ -29,6 +29,7 @@ https://opensource.org/licenses/MIT
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using UnityEngine;
 
 namespace tracer
@@ -423,6 +424,59 @@ namespace tracer
                 writer.Write(far);
                 writer.Write(focalDist);
                 writer.Write(aperture);
+            }
+        }
+
+        //!
+        //! Data structure for serialising SceneNodes representing spatial comment pins
+        //! containing a resolved status and a dynamically sized UTF-8 JSON comment history.
+        //!
+        [System.Serializable]
+        public class SceneNodeComment : SceneNode
+        {
+            //! Flag that determines whether the comment thread is marked as resolved.
+            public bool isResolved;
+            //! The serialized JSON string containing the comment history.
+            public string commentsJson;
+
+            //! Helper property calculating the exact UTF-8 byte length of the JSON string.
+            private int CommentByteCount => string.IsNullOrEmpty(commentsJson) ? 0 : Encoding.UTF8.GetByteCount(commentsJson);
+
+            // Base(112) + isResolved(4) + byteCount(4) + commentsJson(1 * byteCount)
+            public override int FileStructureSize => 120 + CommentByteCount;
+
+            public override void Populate(BinaryReader reader)
+            {
+                base.Populate(reader); // Reads first 112 bytes
+                isResolved = reader.ReadInt32() != 0; // Legacy Mono 4-byte boolean
+
+                int byteCount = reader.ReadInt32();
+                if (byteCount > 0)
+                {
+                    byte[] jsonBytes = reader.ReadBytes(byteCount);
+                    commentsJson = Encoding.UTF8.GetString(jsonBytes);
+                }
+                else
+                {
+                    commentsJson = string.Empty;
+                }
+            }
+
+            public override void Serialize(BinaryWriter writer)
+            {
+                base.Serialize(writer); // Writes 112 bytes base
+                writer.Write(isResolved ? 1 : 0); // Legacy Mono 4-byte boolean
+
+                if (!string.IsNullOrEmpty(commentsJson))
+                {
+                    byte[] jsonBytes = Encoding.UTF8.GetBytes(commentsJson);
+                    writer.Write(jsonBytes.Length);
+                    writer.Write(jsonBytes);
+                }
+                else
+                {
+                    writer.Write(0);
+                }
             }
         }
 
